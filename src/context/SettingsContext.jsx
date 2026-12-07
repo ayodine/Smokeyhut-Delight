@@ -46,13 +46,16 @@ function applyRow(key, value) {
 
 export function SettingsProvider({ children }) {
   const [settings, setSettingsState] = useState(() => {
-    const saved = localStorage.getItem('smokey_settings');
-    if (saved) {
-      try {
-        return JSON.parse(saved);
-      } catch (e) {
-        return defaultSettings;
+    try {
+      const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('smokey_settings') : null;
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return { ...defaultSettings, ...parsed };
+        }
       }
+    } catch {
+      // Corrupt JSON or restricted storage — fall back cleanly to defaults
     }
     return defaultSettings;
   });
@@ -65,7 +68,12 @@ export function SettingsProvider({ children }) {
     let lastFocusFetch = 0;
 
     const fetchRemoteSettings = (force = false) => {
-      const lastFetched = Number(localStorage.getItem('smokey_settings_fetched_at') || 0);
+      let lastFetched = 0;
+      try {
+        lastFetched = Number(localStorage.getItem('smokey_settings_fetched_at') || 0);
+      } catch {
+        lastFetched = 0;
+      }
       const isStale = force || (Date.now() - lastFetched > SETTINGS_TTL_MS);
 
       if (!isStale) return;
@@ -78,7 +86,11 @@ export function SettingsProvider({ children }) {
         publicSupabase.from('app_settings').select('key,value').eq('key', 'delivery_promo').single(),
         publicSupabase.from('app_settings').select('key,value').eq('key', 'paystack').single(),
       ]).then((results) => {
-        localStorage.setItem('smokey_settings_fetched_at', String(Date.now()));
+        try {
+          localStorage.setItem('smokey_settings_fetched_at', String(Date.now()));
+        } catch {
+          // ignore storage quota errors
+        }
         setSettingsState(prev => {
           let next = { ...prev };
           for (const res of results) {
@@ -123,7 +135,11 @@ export function SettingsProvider({ children }) {
   }, []);
 
   useEffect(() => {
-    localStorage.setItem('smokey_settings', JSON.stringify(settings));
+    try {
+      localStorage.setItem('smokey_settings', JSON.stringify(settings));
+    } catch {
+      // ignore private browsing / quota errors
+    }
   }, [settings]);
 
   const setSettings = async (newSettings) => {
@@ -161,7 +177,11 @@ export function SettingsProvider({ children }) {
       const err = results.find(r => r.error);
       if (err) return { error: err.error };
       // Bust TTL so next load re-fetches the new values
-      localStorage.removeItem('smokey_settings_fetched_at');
+      try {
+        localStorage.removeItem('smokey_settings_fetched_at');
+      } catch {
+        // ignore storage errors
+      }
     }
     return { error: null };
   };

@@ -11,7 +11,18 @@ const CART_KEY = 'smokeyhut_cart';
 export function CartProvider({ children }) {
   const [items, setItems] = useState(() => {
     try {
-      return JSON.parse(localStorage.getItem(CART_KEY)) || [];
+      const parsed = JSON.parse(localStorage.getItem(CART_KEY)) || [];
+      return Array.isArray(parsed)
+        ? parsed.map((item) => {
+            if (item && typeof item.name === 'string' && item.name.includes('[object Object]')) {
+              return {
+                ...item,
+                name: item.original_name || item.parent_name || 'Smokey Item',
+              };
+            }
+            return item;
+          })
+        : [];
     } catch {
       return [];
     }
@@ -75,18 +86,21 @@ export function CartProvider({ children }) {
   }, [items, total, itemCount, trackCartChange]);
 
   const addItem = useCallback((product) => {
+    const addQty = Math.max(1, Number(product?.qty || 1));
     setItems(prev => {
       const existing = prev.find(i => i.id === product.id);
       if (existing) {
-        return prev.map(i => i.id === product.id ? { ...i, ...product, qty: i.qty + 1 } : i);
+        return prev.map(i => i.id === product.id ? { ...i, ...product, qty: i.qty + addQty } : i);
       }
-      return [...prev, { ...product, qty: 1 }];
+      return [...prev, { ...product, qty: addQty }];
     });
 
     trackAddToCart({
       id: product.id,
       name: product.name,
       price: product.price,
+      qty: addQty,
+      category: product.category_id || product.category || '',
     });
   }, []);
 
@@ -99,14 +113,65 @@ export function CartProvider({ children }) {
         if (!dbProd) return item;
         const hasDbPreorderFields = dbProd.preorder_enabled !== undefined && (dbProd.preorder_enabled || dbProd.preorder_release_date);
         const hasDbDispatchFields = dbProd.dispatch_surcharge_enabled !== undefined;
-        if (!hasDbPreorderFields && !hasDbDispatchFields) return item;
+        const hasDbFreeShippingFields = dbProd.free_shipping !== undefined;
+        const hasCorruptedName = typeof item.name === 'string' && item.name.includes('[object Object]');
+        const hasDbPrice = !item.is_promo_reward && dbProd.price != null && Number.isFinite(Number(dbProd.price));
+        const nextPrice = hasDbPrice ? Number(dbProd.price) : Number(item.price || 0);
+        const hasPriceDrift = hasDbPrice && Number(item.price || 0) !== nextPrice;
+        const nextCutoff = dbProd.same_day_cutoff ?? item.same_day_cutoff ?? null;
+        const nextCategoryId = dbProd.category_id ?? item.category_id ?? null;
+        const nextFreeShipping = hasDbFreeShippingFields ? Boolean(dbProd.free_shipping) : item.free_shipping;
+        const nextFreeShippingMode = dbProd.free_shipping_zone_mode ?? item.free_shipping_zone_mode ?? 'all';
+        const nextFreeShippingAreas = Array.isArray(dbProd.free_shipping_areas)
+          ? dbProd.free_shipping_areas
+          : (Array.isArray(item.free_shipping_areas) ? item.free_shipping_areas : []);
+        const nextFreeShippingZoneIds = Array.isArray(dbProd.free_shipping_zone_ids)
+          ? dbProd.free_shipping_zone_ids
+          : (Array.isArray(item.free_shipping_zone_ids) ? item.free_shipping_zone_ids : []);
+        const nextFreeShippingFeeOverrides = Array.isArray(dbProd.free_shipping_fee_overrides)
+          ? dbProd.free_shipping_fee_overrides
+          : (Array.isArray(item.free_shipping_fee_overrides) ? item.free_shipping_fee_overrides : []);
+        const nextFreeShippingAllowMixedCart = hasDbFreeShippingFields
+          ? Boolean(dbProd.free_shipping_allow_mixed_cart)
+          : Boolean(item.free_shipping_allow_mixed_cart);
+
+        if (
+          !hasDbPreorderFields &&
+          !hasDbDispatchFields &&
+          !hasDbFreeShippingFields &&
+          !hasCorruptedName &&
+          !hasPriceDrift &&
+          dbProd.same_day_cutoff === undefined &&
+          dbProd.category_id === undefined
+        ) {
+          return item;
+        }
 
         const nextPreorderEnabled = hasDbPreorderFields ? dbProd.preorder_enabled : item.preorder_enabled;
         const nextPreorderRelease = hasDbPreorderFields ? dbProd.preorder_release_date : item.preorder_release_date;
         const nextPreorderMode = hasDbPreorderFields ? dbProd.preorder_scheduling_mode : item.preorder_scheduling_mode;
         const nextPreorderMsg = hasDbPreorderFields ? dbProd.preorder_message : item.preorder_message;
 
+        const repairedName = hasCorruptedName
+          ? (dbProd.name || item.original_name || item.parent_name || item.name)
+          : (!item.variant_label && !item.is_promo_reward && dbProd.name && dbProd.name !== item.name
+            ? dbProd.name
+            : item.name);
+
         const shouldUpdate =
+          hasCorruptedName ||
+          hasPriceDrift ||
+          repairedName !== item.name ||
+          item.same_day_cutoff !== nextCutoff ||
+          item.category_id !== nextCategoryId ||
+          (hasDbFreeShippingFields && (
+            Boolean(item.free_shipping) !== Boolean(nextFreeShipping) ||
+            (item.free_shipping_zone_mode || 'all') !== nextFreeShippingMode ||
+            JSON.stringify(item.free_shipping_areas || []) !== JSON.stringify(nextFreeShippingAreas) ||
+            JSON.stringify(item.free_shipping_zone_ids || []) !== JSON.stringify(nextFreeShippingZoneIds) ||
+            JSON.stringify(item.free_shipping_fee_overrides || []) !== JSON.stringify(nextFreeShippingFeeOverrides) ||
+            Boolean(item.free_shipping_allow_mixed_cart) !== nextFreeShippingAllowMixedCart
+          )) ||
           item.preorder_enabled !== nextPreorderEnabled ||
           item.preorder_release_date !== nextPreorderRelease ||
           item.preorder_scheduling_mode !== nextPreorderMode ||
@@ -116,6 +181,16 @@ export function CartProvider({ children }) {
         changed = true;
         return {
           ...item,
+          name: repairedName,
+          price: nextPrice,
+          same_day_cutoff: nextCutoff,
+          category_id: nextCategoryId,
+          free_shipping: nextFreeShipping,
+          free_shipping_zone_mode: nextFreeShippingMode,
+          free_shipping_areas: nextFreeShippingAreas,
+          free_shipping_zone_ids: nextFreeShippingZoneIds,
+          free_shipping_fee_overrides: nextFreeShippingFeeOverrides,
+          free_shipping_allow_mixed_cart: nextFreeShippingAllowMixedCart,
           preorder_enabled: nextPreorderEnabled,
           preorder_open_at: dbProd.preorder_open_at ?? item.preorder_open_at,
           preorder_release_date: nextPreorderRelease,

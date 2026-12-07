@@ -34,6 +34,20 @@ export function getLagosDateString(now = new Date()) {
 }
 
 /**
+ * Returns tomorrow's YYYY-MM-DD date string strictly in Africa/Lagos timezone,
+ * independent of the customer's device timezone or local DST rules.
+ */
+export function getLagosTomorrowDateString(now = new Date()) {
+  const todayLagos = getLagosDateString(now);
+  const [y, m, d] = todayLagos.split('-').map(Number);
+  const next = new Date(Date.UTC(y, m - 1, d + 1));
+  const yy = next.getUTCFullYear();
+  const mm = String(next.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(next.getUTCDate()).padStart(2, '0');
+  return `${yy}-${mm}-${dd}`;
+}
+
+/**
  * Formats a YYYY-MM-DD date string into a readable label (e.g. "Dec 1, 2026" or "Tuesday, Dec 1, 2026").
  */
 export function formatReleaseDate(dateStr, includeWeekday = false) {
@@ -279,7 +293,7 @@ export function evaluateCartPreorders(cartItems = [], dbProductsMap = null, now 
     effectiveSchedulingMode,
     minDeliveryDate,
     mixedCartNotice: isMixedCart
-      ? `Your cart contains both a pre-order item (available from ${formatReleaseDate(latestReleaseDate) || 'its release date'}) and regular menu item(s). Combined orders are fulfilled together on or after ${formatReleaseDate(latestReleaseDate) || 'the release date'}. For immediate delivery of regular items, please place them in a separate order.`
+      ? `All items will be delivered together from ${formatReleaseDate(latestReleaseDate) || 'the release date'}. Order separately for today.`
       : null,
   };
 }
@@ -336,6 +350,9 @@ export function validatePreorderDeliveryDate(arg1, arg2 = null, arg3 = new Date(
 
   if (!cleanSelected) {
     if (schedulingMode === 'schedule_at_checkout' && !isPostOrderCustomerScheduling) {
+      if (cleanRelease && todayLagos >= cleanRelease) {
+        return { valid: true, isValid: true, error: null };
+      }
       const error = `Please select a delivery date on or after ${formatReleaseDate(cleanRelease) || 'the release date'}.`;
       return { valid: false, isValid: false, error };
     }

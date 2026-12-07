@@ -1,41 +1,35 @@
-import React, { createContext, useContext, useState } from 'react';
-import { CheckCircle, XCircle, Info } from 'lucide-react';
+import React, { createContext, useContext, useRef, useState } from 'react';
+import { ToastNotification } from '../components/ui';
 
 const ToastContext = createContext(null);
 
 export function ToastProvider({ children }) {
   const [toast, setToast] = useState(null);
+  const timerRef = useRef(null);
 
   const showToast = (title, subtitle = '', type = 'success') => {
+    if (timerRef.current) clearTimeout(timerRef.current);
     setToast({ title, subtitle, type });
-    setTimeout(() => setToast(null), 3000);
+    timerRef.current = setTimeout(() => setToast(null), 3200);
   };
 
   return (
     <ToastContext.Provider value={{ showToast }}>
       {children}
-      {toast && <ToastUI {...toast} onClose={() => setToast(null)} />}
+      {toast && (
+        <div className="smh-toast-viewport" aria-live="polite">
+          <ToastNotification
+            type={toast.type}
+            title={toast.title}
+            message={toast.subtitle}
+            onClose={() => {
+              if (timerRef.current) clearTimeout(timerRef.current);
+              setToast(null);
+            }}
+          />
+        </div>
+      )}
     </ToastContext.Provider>
-  );
-}
-
-function ToastUI({ title, subtitle, type, onClose }) {
-  const icons = { 
-    success: <CheckCircle size={20} color="#22c55e" />, 
-    error: <XCircle size={20} color="#ef4444" />, 
-    info: <Info size={20} color="#F5C518" /> 
-  };
-  return (
-    <div className={`toast toast-${type} show`} role="alert">
-      <span className="toast-icon" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-        {icons[type] || <Info size={20} color="#F5C518" />}
-      </span>
-      <div>
-        <div className="toast-text">{title}</div>
-        {subtitle && <div className="toast-sub">{subtitle}</div>}
-      </div>
-      <button className="toast-close" onClick={onClose}>✕</button>
-    </div>
   );
 }
 

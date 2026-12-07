@@ -4,9 +4,64 @@
  * Safe to execute in browser and SSR/test environments (guards against missing window/globals).
  */
 
+import { getAttribution } from './attribution';
+
 export const GA4_MEASUREMENT_ID = 'G-Y6HGZ973EK';
+export const PRIMARY_META_PIXEL_ID = '2075210502884185';
+export const BUKA_RICE_META_PIXEL_ID = '1469697521918320';
 export const SNAP_PIXEL_ID = '50b7945b-504b-48b7-9802-0411c32675b2';
+export const BUKA_RICE_SNAP_PIXEL_ID = '45d1f695-91b8-47a5-85d6-e24a59207ac9';
 const TRACKED_SNAP_PURCHASES_KEY = 'smokey_snap_tracked_purchases';
+const TRACKED_SNAP_BUKA_PURCHASES_KEY = 'smokey_snap_buka_tracked_purchases';
+const TRACKED_META_PURCHASES_KEY = 'smokey_meta_tracked_purchases';
+const SUPABASE_URL = import.meta.env?.VITE_SUPABASE_URL || 'https://itpnfalqjjicesqcjzix.supabase.co';
+const SUPABASE_ANON_KEY = import.meta.env?.VITE_SUPABASE_ANON_KEY || '';
+export const SNAP_BUKA_EVENTS_ENDPOINT = `${SUPABASE_URL}/functions/v1/snap-buka-events`;
+
+export function isBukaRiceCategory(category = '', name = '') {
+  const catLower = String(category || '').toLowerCase();
+  const nameLower = String(name || '').toLowerCase();
+  return catLower.includes('buka') || nameLower.includes('buka rice');
+}
+
+export function isBukaRiceUrl(search = '', pathname = '') {
+  return /buka/i.test(`${pathname || ''}${search || ''}`);
+}
+
+export function getBukaRiceCartSummary(items = []) {
+  const list = Array.isArray(items) ? items : [];
+  const bukaRiceItems = list.filter((it) =>
+    isBukaRiceCategory(it?.category_id || it?.category || '', it?.name || '')
+  );
+  const bukaRiceCount = bukaRiceItems.reduce(
+    (sum, it) => sum + Math.max(1, Number(it?.qty) || 1),
+    0
+  );
+  const bukaRiceSubtotal = bukaRiceItems.reduce(
+    (sum, it) => sum + (Number(it?.price) || 0) * Math.max(1, Number(it?.qty) || 1),
+    0
+  );
+  const bukaRiceItemIds = bukaRiceItems
+    .filter((it) => it?.id != null)
+    .map((it) => String(it.id));
+
+  return {
+    hasBukaRice: bukaRiceItems.length > 0,
+    bukaRiceItems,
+    bukaRiceCount,
+    bukaRiceSubtotal,
+    bukaRiceItemIds,
+  };
+}
+
+function fbqTrackSingle(pixelId, eventName, payload) {
+  if (!isBrowser() || typeof window.fbq !== 'function') return;
+  if (payload !== undefined) {
+    window.fbq('trackSingle', pixelId, eventName, payload);
+  } else {
+    window.fbq('trackSingle', pixelId, eventName);
+  }
+}
 
 function isBrowser() {
   return typeof window !== 'undefined';
@@ -158,13 +213,10 @@ if (isBrowser() && !(typeof process !== 'undefined' && process.env?.NODE_ENV ===
   }, 1000);
 }
 
-/**
- * Once-only order purchase tracking helper to prevent duplicate Snapchat events
- */
-export function hasSnapPurchaseFired(orderId) {
+function hasTrackedPurchase(storageKey, orderId) {
   if (!orderId || !isBrowser()) return false;
   try {
-    const raw = window.localStorage?.getItem(TRACKED_SNAP_PURCHASES_KEY);
+    const raw = window.localStorage?.getItem(storageKey);
     const list = raw ? JSON.parse(raw) : [];
     return list.includes(String(orderId));
   } catch {
@@ -172,19 +224,155 @@ export function hasSnapPurchaseFired(orderId) {
   }
 }
 
-export function markSnapPurchaseFired(orderId) {
+function markTrackedPurchase(storageKey, orderId) {
   if (!orderId || !isBrowser()) return;
   try {
-    const raw = window.localStorage?.getItem(TRACKED_SNAP_PURCHASES_KEY);
+    const raw = window.localStorage?.getItem(storageKey);
     const list = raw ? JSON.parse(raw) : [];
     const idStr = String(orderId);
     if (!list.includes(idStr)) {
       list.push(idStr);
       // Retain max 200 orders to keep localStorage lean
       if (list.length > 200) list.splice(0, list.length - 200);
-      window.localStorage?.setItem(TRACKED_SNAP_PURCHASES_KEY, JSON.stringify(list));
+      window.localStorage?.setItem(storageKey, JSON.stringify(list));
     }
   } catch {}
+}
+
+/**
+ * Once-only order purchase tracking helper to prevent duplicate Snapchat events
+ */
+export function hasSnapPurchaseFired(orderId) {
+  return hasTrackedPurchase(TRACKED_SNAP_PURCHASES_KEY, orderId);
+}
+
+export function markSnapPurchaseFired(orderId) {
+  markTrackedPurchase(TRACKED_SNAP_PURCHASES_KEY, orderId);
+}
+
+export function hasBukaSnapPurchaseFired(orderId) {
+  return hasTrackedPurchase(TRACKED_SNAP_BUKA_PURCHASES_KEY, orderId);
+}
+
+export function markBukaSnapPurchaseFired(orderId) {
+  markTrackedPurchase(TRACKED_SNAP_BUKA_PURCHASES_KEY, orderId);
+}
+
+export function hasMetaPurchaseFired(orderId) {
+  return hasTrackedPurchase(TRACKED_META_PURCHASES_KEY, orderId);
+}
+
+export function markMetaPurchaseFired(orderId) {
+  markTrackedPurchase(TRACKED_META_PURCHASES_KEY, orderId);
+}
+
+export function getSnapCookieId() {
+  if (!isBrowser() || typeof document === 'undefined') return '';
+  try {
+    const cookies = String(document.cookie || '').split(';');
+    for (const part of cookies) {
+      const idx = part.indexOf('=');
+      if (idx === -1) continue;
+      const name = part.slice(0, idx).trim();
+      if (name === '_scid') {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      }
+    }
+  } catch {}
+  return '';
+}
+
+export function getSnapClickId() {
+  if (!isBrowser()) return '';
+  try {
+    const search = window.location?.search || '';
+    if (search) {
+      const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
+      for (const [key, val] of params.entries()) {
+        const lower = key.toLowerCase();
+        if ((lower === 'sccid' || lower === 'sc_cid') && val.trim()) {
+          return val.trim();
+        }
+      }
+    }
+    const attr = getAttribution();
+    if (
+      attr?.click_id_type === 'ScCid' &&
+      attr.ad_click_id &&
+      attr.ad_click_id !== 'snap_ref' &&
+      attr.ad_click_id !== 'snap_utm'
+    ) {
+      return String(attr.ad_click_id).trim();
+    }
+  } catch {}
+  return '';
+}
+
+/**
+ * Dispatch a server-side Conversions API v3 event strictly for the dedicated
+ * Buka Rice Snap Pixel without invoking window.snaptr (which broadcasts to all pixels).
+ */
+export function sendBukaRiceSnapCapiEvent({
+  eventName,
+  eventId,
+  customData = {},
+  userData = {},
+} = {}) {
+  if (!isBrowser() || !eventName) return;
+
+  const fetchFn = (typeof window !== 'undefined' && window.fetch) || (typeof fetch === 'function' ? fetch : null);
+  const isTestEnv = typeof process !== 'undefined' && process.env?.NODE_ENV === 'test';
+  if (!fetchFn || (isTestEnv && !('mock' in fetchFn))) return;
+
+  try {
+    const rawUserData = {
+      sc_cookie1: getSnapCookieId(),
+      sc_click_id: getSnapClickId(),
+      client_user_agent: typeof navigator !== 'undefined' ? navigator.userAgent : undefined,
+      client_ip_address: getCachedIp() || undefined,
+      ...userData,
+    };
+
+    const user_data = {};
+    for (const [key, val] of Object.entries(rawUserData)) {
+      if (val === undefined || val === null || val === '') continue;
+      if (Array.isArray(val) && val.length === 0) continue;
+      user_data[key] = val;
+    }
+
+    const custom_data = {};
+    for (const [key, val] of Object.entries(customData || {})) {
+      if (val === undefined || val === null || val === '') continue;
+      if (Array.isArray(val) && val.length === 0) continue;
+      custom_data[key] = val;
+    }
+
+    const payload = {
+      event_name: eventName,
+      ...(eventId ? { event_id: eventId } : {}),
+      event_time: Math.floor(Date.now() / 1000),
+      ...(window.location?.href ? { event_source_url: window.location.href } : {}),
+      user_data,
+      ...(Object.keys(custom_data).length > 0 ? { custom_data } : {}),
+    };
+
+    const headers = { 'Content-Type': 'application/json' };
+    if (SUPABASE_ANON_KEY) {
+      headers.apikey = SUPABASE_ANON_KEY;
+      headers.Authorization = `Bearer ${SUPABASE_ANON_KEY}`;
+    }
+
+    Promise.resolve(
+      fetchFn(SNAP_BUKA_EVENTS_ENDPOINT, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        keepalive: true,
+      })
+    ).catch(() => {});
+  } catch (e) {
+    console.warn('[Analytics] Buka Rice Snap CAPI error:', e);
+  }
 }
 
 /**
@@ -202,7 +390,10 @@ export function trackPageView() {
 
   if (window.fbq) {
     try {
-      window.fbq('track', 'PageView');
+      fbqTrackSingle(PRIMARY_META_PIXEL_ID, 'PageView');
+      if (isBukaRiceUrl(window.location?.search, window.location?.pathname)) {
+        fbqTrackSingle(BUKA_RICE_META_PIXEL_ID, 'PageView');
+      }
     } catch (e) {
       console.warn('[Analytics] Meta Pixel PageView error:', e);
     }
@@ -214,6 +405,13 @@ export function trackPageView() {
     } catch (e) {
       console.warn('[Analytics] Snap Pixel PAGE_VIEW error:', e);
     }
+  }
+
+  if (isBukaRiceUrl(window.location?.search, window.location?.pathname)) {
+    sendBukaRiceSnapCapiEvent({
+      eventName: 'PAGE_VIEW',
+      customData: { content_category: 'buka-rice' },
+    });
   }
 }
 
@@ -231,10 +429,21 @@ export function trackViewContent({ category = 'Shop Catalog', name = 'Shop Catal
 
   if (window.fbq) {
     try {
-      window.fbq('track', 'ViewContent', {
+      fbqTrackSingle(PRIMARY_META_PIXEL_ID, 'ViewContent', {
         content_type: 'product_group',
         content_name: name,
+        content_category: category,
       });
+      if (
+        isBukaRiceCategory(category, name) ||
+        isBukaRiceUrl(window.location?.search, window.location?.pathname)
+      ) {
+        fbqTrackSingle(BUKA_RICE_META_PIXEL_ID, 'ViewContent', {
+          content_type: 'product_group',
+          content_name: name,
+          content_category: 'buka-rice',
+        });
+      }
     } catch (e) {
       console.warn('[Analytics] Meta Pixel ViewContent error:', e);
     }
@@ -250,37 +459,62 @@ export function trackViewContent({ category = 'Shop Catalog', name = 'Shop Catal
       console.warn('[Analytics] Snap Pixel VIEW_CONTENT error:', e);
     }
   }
+
+  if (
+    isBukaRiceCategory(category, name) ||
+    isBukaRiceUrl(window.location?.search, window.location?.pathname)
+  ) {
+    sendBukaRiceSnapCapiEvent({
+      eventName: 'VIEW_CONTENT',
+      customData: { content_category: 'buka-rice' },
+    });
+  }
 }
 
 /**
  * Track adding an item to the shopping cart
  */
-export function trackAddToCart({ id, name, price = 0, currency = 'NGN' } = {}) {
+export function trackAddToCart({ id, name, price = 0, qty = 1, category = '', currency = 'NGN' } = {}) {
   if (!isBrowser()) return;
 
+  const lineQty = Math.max(1, Number(qty) || 1);
   const numPrice = Number(price) || 0;
+  const lineValue = numPrice * lineQty;
 
   // GA4
   ga4('event', 'add_to_cart', {
     currency,
-    value: numPrice,
+    value: lineValue,
     items: [{
       item_id: id != null ? String(id) : undefined,
       item_name: name,
       price: numPrice,
-      quantity: 1,
+      quantity: lineQty,
     }],
   });
 
   if (window.fbq) {
     try {
-      window.fbq('track', 'AddToCart', {
+      const fbPayload = {
         content_name: name,
         content_ids: id != null ? [String(id)] : [],
         content_type: 'product',
-        value: numPrice,
+        ...(category ? { content_category: String(category) } : {}),
+        value: lineValue,
         currency,
-      });
+      };
+      fbqTrackSingle(PRIMARY_META_PIXEL_ID, 'AddToCart', fbPayload);
+
+      if (isBukaRiceCategory(category, name)) {
+        fbqTrackSingle(BUKA_RICE_META_PIXEL_ID, 'AddToCart', {
+          content_name: name,
+          content_ids: id != null ? [String(id)] : [],
+          content_type: 'product',
+          content_category: 'buka-rice',
+          value: lineValue,
+          currency,
+        });
+      }
     } catch (e) {
       console.warn('[Analytics] Meta Pixel AddToCart error:', e);
     }
@@ -292,20 +526,33 @@ export function trackAddToCart({ id, name, price = 0, currency = 'NGN' } = {}) {
         item_category: 'product',
         item_ids: id != null ? [String(id)] : [],
         description: name,
-        price: numPrice,
+        price: lineValue,
         currency,
-        number_items: 1,
+        number_items: lineQty,
       });
     } catch (e) {
       console.warn('[Analytics] Snap Pixel ADD_CART error:', e);
     }
+  }
+
+  if (isBukaRiceCategory(category, name)) {
+    sendBukaRiceSnapCapiEvent({
+      eventName: 'ADD_CART',
+      customData: {
+        value: lineValue,
+        currency,
+        ...(id != null ? { content_ids: [String(id)] } : {}),
+        content_category: 'buka-rice',
+        num_items: lineQty,
+      },
+    });
   }
 }
 
 /**
  * Track starting checkout
  */
-export function trackInitiateCheckout({ total = 0, itemsCount = 0, itemIds = [], currency = 'NGN' } = {}) {
+export function trackInitiateCheckout({ total = 0, itemsCount = 0, itemIds = [], items = [], currency = 'NGN' } = {}) {
   if (!isBrowser()) return;
 
   const numTotal = Number(total) || 0;
@@ -319,13 +566,25 @@ export function trackInitiateCheckout({ total = 0, itemsCount = 0, itemIds = [],
 
   if (window.fbq) {
     try {
-      window.fbq('track', 'InitiateCheckout', {
+      fbqTrackSingle(PRIMARY_META_PIXEL_ID, 'InitiateCheckout', {
         content_type: 'product',
         content_ids: itemIds && itemIds.length > 0 ? itemIds.map(String) : undefined,
         num_items: numItems,
         value: numTotal,
         currency,
       });
+
+      const buka = getBukaRiceCartSummary(items);
+      if (buka.hasBukaRice) {
+        fbqTrackSingle(BUKA_RICE_META_PIXEL_ID, 'InitiateCheckout', {
+          content_type: 'product',
+          content_category: 'buka-rice',
+          content_ids: buka.bukaRiceItemIds,
+          num_items: buka.bukaRiceCount,
+          value: buka.bukaRiceSubtotal,
+          currency,
+        });
+      }
     } catch (e) {
       console.warn('[Analytics] Meta Pixel InitiateCheckout error:', e);
     }
@@ -345,6 +604,20 @@ export function trackInitiateCheckout({ total = 0, itemsCount = 0, itemIds = [],
     } catch (e) {
       console.warn('[Analytics] Snap Pixel START_CHECKOUT error:', e);
     }
+  }
+
+  const buka = getBukaRiceCartSummary(items);
+  if (buka.hasBukaRice) {
+    sendBukaRiceSnapCapiEvent({
+      eventName: 'START_CHECKOUT',
+      customData: {
+        value: buka.bukaRiceSubtotal,
+        currency,
+        content_ids: buka.bukaRiceItemIds,
+        content_category: 'buka-rice',
+        num_items: buka.bukaRiceCount,
+      },
+    });
   }
 }
 
@@ -409,7 +682,7 @@ export async function updateSnapchatUserMatching(customer = {}) {
 /**
  * Track adding payment info (e.g. proceeding to card payment)
  */
-export function trackAddPaymentInfo({ total = 0, itemsCount = 0, currency = 'NGN' } = {}) {
+export function trackAddPaymentInfo({ total = 0, itemsCount = 0, items = [], currency = 'NGN' } = {}) {
   if (!isBrowser()) return;
 
   const numTotal = Number(total) || 0;
@@ -423,12 +696,24 @@ export function trackAddPaymentInfo({ total = 0, itemsCount = 0, currency = 'NGN
 
   if (window.fbq) {
     try {
-      window.fbq('track', 'AddPaymentInfo', {
+      fbqTrackSingle(PRIMARY_META_PIXEL_ID, 'AddPaymentInfo', {
         content_type: 'product',
         value: numTotal,
         currency,
         num_items: numItems,
       });
+
+      const buka = getBukaRiceCartSummary(items);
+      if (buka.hasBukaRice) {
+        fbqTrackSingle(BUKA_RICE_META_PIXEL_ID, 'AddPaymentInfo', {
+          content_type: 'product',
+          content_category: 'buka-rice',
+          content_ids: buka.bukaRiceItemIds,
+          value: buka.bukaRiceSubtotal,
+          currency,
+          num_items: buka.bukaRiceCount,
+        });
+      }
     } catch (e) {
       console.warn('[Analytics] Meta Pixel AddPaymentInfo error:', e);
     }
@@ -445,18 +730,33 @@ export function trackAddPaymentInfo({ total = 0, itemsCount = 0, currency = 'NGN
       console.warn('[Analytics] Snap Pixel ADD_BILLING error:', e);
     }
   }
+
+  const buka = getBukaRiceCartSummary(items);
+  if (buka.hasBukaRice) {
+    sendBukaRiceSnapCapiEvent({
+      eventName: 'ADD_BILLING',
+      customData: {
+        value: buka.bukaRiceSubtotal,
+        currency,
+        content_ids: buka.bukaRiceItemIds,
+        content_category: 'buka-rice',
+        num_items: buka.bukaRiceCount,
+      },
+    });
+  }
 }
 
 /**
  * Track order purchase completion.
  * Passes comprehensive customer identifiers (normalized and SHA-256 hashed),
  * client deduplication ID, purchase value, currency and transaction ID.
- * Ensures the Snapchat Purchase event fires only once per completed order.
+ * Ensures the Snapchat and Meta Purchase events fire only once per completed order.
  */
 export async function trackPurchase({
   orderId,
   total,
   itemsCount,
+  items = [],
   currency = 'NGN',
   customer = {},
 } = {}) {
@@ -476,8 +776,8 @@ export async function trackPurchase({
     ga4('event', 'purchase', ga4Payload);
   }
 
-  // 2. Meta (Facebook) Pixel - standard tracking
-  if (window.fbq) {
+  // 2. Meta (Facebook) Pixel - Primary store pixel + scoped Buka Rice ad account pixel
+  if (window.fbq && !(orderId && hasMetaPurchaseFired(orderId))) {
     try {
       const fbPayload = {
         content_type: 'product',
@@ -487,22 +787,38 @@ export async function trackPurchase({
       if (numItems != null) fbPayload.num_items = numItems;
       if (orderId != null) fbPayload.order_id = String(orderId);
 
-      window.fbq('track', 'Purchase', fbPayload);
+      fbqTrackSingle(PRIMARY_META_PIXEL_ID, 'Purchase', fbPayload);
+
+      const buka = getBukaRiceCartSummary(items);
+      if (buka.hasBukaRice) {
+        const bukaPayload = {
+          content_type: 'product',
+          content_category: 'buka-rice',
+          content_ids: buka.bukaRiceItemIds,
+          currency,
+          value: buka.bukaRiceSubtotal,
+          num_items: buka.bukaRiceCount,
+        };
+        if (orderId != null) bukaPayload.order_id = String(orderId);
+        fbqTrackSingle(BUKA_RICE_META_PIXEL_ID, 'Purchase', bukaPayload);
+      }
+
+      if (orderId) {
+        markMetaPurchaseFired(orderId);
+      }
     } catch (e) {
       console.warn('[Analytics] Meta Pixel Purchase error:', e);
     }
   }
 
-  // 3. Snapchat Pixel - enriched tracking with customer matching & deduplication
-  if (window.snaptr) {
-    // Ensure the Snapchat Purchase event fires only ONCE per completed order
-    if (orderId && hasSnapPurchaseFired(orderId)) {
-      console.info(`[Analytics] Snap Purchase event already fired for order ${orderId}. Skipping.`);
-      return;
-    }
+  // Normalize & hash customer identifiers once for Snapchat Pixel & Buka Rice CAPI v3
+  const buka = getBukaRiceCartSummary(items);
+  const shouldFirePrimarySnap = Boolean(window.snaptr && !(orderId && hasSnapPurchaseFired(orderId)));
+  const shouldFireBukaSnap = Boolean(buka.hasBukaRice && !(orderId && hasBukaSnapPurchaseFired(orderId)));
 
+  let hashedCustomer = null;
+  if (shouldFirePrimarySnap || shouldFireBukaSnap) {
     try {
-      // Normalize customer identifiers
       const emailNorm = normalizeEmail(customer?.email);
       const phoneNorm = normalizePhone(customer?.phone);
       const firstNorm = normalizeName(customer?.firstName);
@@ -510,7 +826,6 @@ export async function trackPurchase({
       const postalNorm = normalizePostalCode(customer?.postalCode || customer?.postcode);
       const ip = getCachedIp() || await fetchClientIp();
 
-      // Compute SHA-256 hashes
       const [emailHash, phoneHash, firstHash, lastHash, postalHash] = await Promise.all([
         sha256(emailNorm),
         sha256(phoneNorm),
@@ -519,61 +834,132 @@ export async function trackPurchase({
         sha256(postalNorm),
       ]);
 
-      // Build customer matching parameters
-      const snapUser = {};
-      if (emailNorm) {
-        snapUser.user_email = emailNorm;
-        snapUser.user_hashed_email = emailHash;
-      }
-      if (phoneNorm) {
-        snapUser.user_phone_number = phoneNorm;
-        snapUser.user_hashed_phone_number = phoneHash;
-      }
-      if (firstNorm) {
-        snapUser.firstname = firstNorm;
-        snapUser.user_hashed_first_name = firstHash;
-      }
-      if (lastNorm) {
-        snapUser.lastname = lastNorm;
-        snapUser.user_hashed_last_name = lastHash;
-      }
-      if (postalNorm) {
-        snapUser.geo_postal_code = postalNorm;
-        snapUser.postal_code = postalNorm;
-        snapUser.user_hashed_postal_code = postalHash;
-      }
-      if (ip) {
-        snapUser.ip_address = ip;
-      }
-
-      // Update pixel user parameters for maximum Advanced Matching diagnostics coverage
-      if (Object.keys(snapUser).length > 0) {
-        try {
-          window.snaptr('init', SNAP_PIXEL_ID, snapUser);
-        } catch (initErr) {
-          console.warn('[Analytics] Snap init update error:', initErr);
-        }
-      }
-
-      // Build Purchase event payload with mandatory fields, customer data, and client deduplication ID
-      const snapPayload = {
-        currency,
-        price: numTotal,
-        transaction_id: String(orderId),
-        client_dedup_id: String(orderId),
-        client_deduplication_id: String(orderId),
-        ...snapUser,
+      hashedCustomer = {
+        emailNorm,
+        phoneNorm,
+        firstNorm,
+        lastNorm,
+        postalNorm,
+        ip,
+        emailHash,
+        phoneHash,
+        firstHash,
+        lastHash,
+        postalHash,
       };
-      if (numItems != null) snapPayload.number_items = numItems;
+    } catch (e) {
+      console.warn('[Analytics] Snapchat customer hashing error:', e);
+    }
+  }
 
-      window.snaptr('track', 'PURCHASE', snapPayload);
+  // 3. Snapchat Pixel - enriched tracking with customer matching & deduplication
+  if (window.snaptr) {
+    if (orderId && hasSnapPurchaseFired(orderId)) {
+      console.info(`[Analytics] Snap Purchase event already fired for order ${orderId}. Skipping.`);
+    } else if (hashedCustomer) {
+      try {
+        const {
+          emailNorm,
+          phoneNorm,
+          firstNorm,
+          lastNorm,
+          postalNorm,
+          ip,
+          emailHash,
+          phoneHash,
+          firstHash,
+          lastHash,
+          postalHash,
+        } = hashedCustomer;
 
-      // Successfully fired — record orderId so it NEVER fires again
+        // Build customer matching parameters
+        const snapUser = {};
+        if (emailNorm) {
+          snapUser.user_email = emailNorm;
+          snapUser.user_hashed_email = emailHash;
+        }
+        if (phoneNorm) {
+          snapUser.user_phone_number = phoneNorm;
+          snapUser.user_hashed_phone_number = phoneHash;
+        }
+        if (firstNorm) {
+          snapUser.firstname = firstNorm;
+          snapUser.user_hashed_first_name = firstHash;
+        }
+        if (lastNorm) {
+          snapUser.lastname = lastNorm;
+          snapUser.user_hashed_last_name = lastHash;
+        }
+        if (postalNorm) {
+          snapUser.geo_postal_code = postalNorm;
+          snapUser.postal_code = postalNorm;
+          snapUser.user_hashed_postal_code = postalHash;
+        }
+        if (ip) {
+          snapUser.ip_address = ip;
+        }
+
+        // Update pixel user parameters for maximum Advanced Matching diagnostics coverage
+        if (Object.keys(snapUser).length > 0) {
+          try {
+            window.snaptr('init', SNAP_PIXEL_ID, snapUser);
+          } catch (initErr) {
+            console.warn('[Analytics] Snap init update error:', initErr);
+          }
+        }
+
+        // Build Purchase event payload with mandatory fields, customer data, and client deduplication ID
+        const snapPayload = {
+          currency,
+          price: numTotal,
+          transaction_id: String(orderId),
+          client_dedup_id: String(orderId),
+          client_deduplication_id: String(orderId),
+          ...snapUser,
+        };
+        if (numItems != null) snapPayload.number_items = numItems;
+
+        window.snaptr('track', 'PURCHASE', snapPayload);
+
+        // Successfully fired — record orderId so it NEVER fires again
+        if (orderId) {
+          markSnapPurchaseFired(orderId);
+        }
+      } catch (e) {
+        console.warn('[Analytics] Snap Pixel PURCHASE error:', e);
+      }
+    }
+  }
+
+  // 4. Dedicated Buka Rice Snapchat Conversions API v3
+  if (shouldFireBukaSnap) {
+    try {
+      const hc = hashedCustomer || {};
+      sendBukaRiceSnapCapiEvent({
+        eventName: 'PURCHASE',
+        eventId: orderId != null ? `buka_purchase_${orderId}` : undefined,
+        customData: {
+          value: buka.bukaRiceSubtotal,
+          currency,
+          content_ids: buka.bukaRiceItemIds,
+          content_category: 'buka-rice',
+          num_items: buka.bukaRiceCount,
+          ...(orderId != null ? { order_id: String(orderId) } : {}),
+        },
+        userData: {
+          ...(hc.emailHash ? { em: [hc.emailHash] } : {}),
+          ...(hc.phoneHash ? { ph: [hc.phoneHash] } : {}),
+          ...(hc.firstHash ? { fn: [hc.firstHash] } : {}),
+          ...(hc.lastHash ? { ln: [hc.lastHash] } : {}),
+          ...(hc.postalHash ? { zp: [hc.postalHash] } : {}),
+          ...(hc.ip ? { client_ip_address: hc.ip } : {}),
+        },
+      });
       if (orderId) {
-        markSnapPurchaseFired(orderId);
+        markBukaSnapPurchaseFired(orderId);
       }
     } catch (e) {
-      console.warn('[Analytics] Snap Pixel PURCHASE error:', e);
+      console.warn('[Analytics] Buka Rice Snap CAPI PURCHASE error:', e);
     }
   }
 }

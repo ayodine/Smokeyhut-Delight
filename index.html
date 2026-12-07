@@ -12,7 +12,7 @@
     </script>
 
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
     <meta http-equiv="Pragma" content="no-cache" />
 
@@ -23,10 +23,16 @@
     <meta name="author" content="Smokeyhut Delight" />
     <link rel="canonical" href="https://smokeyhutdelight.com" />
 
-    <!-- ── Favicon ───────────────────────────────────────────────── -->
-    <link rel="icon" type="image/svg+xml" href="/logo.svg" />
-    <link rel="apple-touch-icon" href="/logo.svg" />
-    <meta name="theme-color" content="#c0201f" />
+    <!-- ── Favicon & PWA ─────────────────────────────────────────── -->
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icons/icon-180.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <meta name="theme-color" content="#FFFFFF" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="Smokeyhut" />
 
     <!-- ── Open Graph (Facebook, WhatsApp, LinkedIn) ─────────────── -->
     <meta property="og:type" content="website" />
@@ -107,7 +113,7 @@
     <!-- ── Preconnect for performance ────────────────────────────── -->
     <link rel="preconnect" href="https://fonts.googleapis.com" />
 
-    <!-- ── Meta Pixel Code ────────────────────────────────────────── -->
+    <!-- ── Meta Pixel Code (Primary Store + Buka Rice Campaign Pixel) ── -->
     <script>
       !function(f,b,e,v,n,t,s)
       {if(f.fbq)return;n=f.fbq=function(){n.callMethod?
@@ -118,7 +124,11 @@
       s.parentNode.insertBefore(t,s)}(window, document,'script',
       'https://connect.facebook.net/en_US/fbevents.js');
       fbq('init', '2075210502884185');
-      fbq('track', 'PageView');
+      fbq('init', '1469697521918320');
+      fbq('trackSingle', '2075210502884185', 'PageView');
+      if (/buka/i.test(window.location.search + window.location.pathname)) {
+        fbq('trackSingle', '1469697521918320', 'PageView');
+      }
     </script>
 
     <!-- Snap Pixel Code -->
@@ -141,6 +151,89 @@
       <img height="1" width="1" style="display:none" src="https://www.facebook.com/tr?id=2075210502884185&ev=PageView&noscript=1" />
     </noscript>
     <div id="root"></div>
+    <script>
+      (function () {
+        window.__SMOKEY_APP_MOUNTED__ = false;
+        var RECOVER_KEY = 'smh_boot_recover_ts';
+        var COOLDOWN_MS = 30000;
+        var recovering = false;
+
+        function clearBrowserCaches() {
+          var jobs = [];
+          try {
+            if (window.caches && typeof window.caches.keys === 'function') {
+              jobs.push(
+                window.caches.keys().then(function (keys) {
+                  return Promise.all(keys.map(function (k) { return window.caches.delete(k); }));
+                })
+              );
+            }
+          } catch (_) {}
+          try {
+            if (navigator.serviceWorker) {
+              if (navigator.serviceWorker.controller) {
+                navigator.serviceWorker.controller.postMessage({ type: 'PURGE_CACHE' });
+              }
+              if (typeof navigator.serviceWorker.getRegistrations === 'function') {
+                jobs.push(
+                  navigator.serviceWorker.getRegistrations().then(function (regs) {
+                    return Promise.all(regs.map(function (r) { return r.update().catch(function () {}); }));
+                  })
+                );
+              }
+            }
+          } catch (_) {}
+          return Promise.all(jobs).catch(function () {});
+        }
+
+        function reloadWithCacheBust() {
+          try {
+            var u = new URL(window.location.href);
+            u.searchParams.set('_smh_r', String(Date.now()));
+            window.location.replace(u.toString());
+          } catch (_) {
+            window.location.reload();
+          }
+        }
+
+        function triggerRecovery() {
+          if (window.__SMOKEY_APP_MOUNTED__ || recovering) return;
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+          recovering = true;
+
+          var now = Date.now();
+          try {
+            var prev = Number(window.sessionStorage.getItem(RECOVER_KEY) || 0);
+            if (prev && now - prev < COOLDOWN_MS) {
+              return;
+            }
+            window.sessionStorage.setItem(RECOVER_KEY, String(now));
+          } catch (_) {}
+
+          clearBrowserCaches().finally(reloadWithCacheBust);
+        }
+
+        window.addEventListener(
+          'error',
+          function (ev) {
+            if (window.__SMOKEY_APP_MOUNTED__) return;
+            var el = ev && ev.target;
+            if (!el || !el.tagName) return;
+            var tag = String(el.tagName).toUpperCase();
+            var src =
+              tag === 'SCRIPT'
+                ? el.src
+                : tag === 'LINK' && el.rel === 'modulepreload'
+                  ? el.href
+                  : '';
+            if (typeof src === 'string' && src.indexOf('/assets/') !== -1) {
+              triggerRecovery();
+            }
+          },
+          true
+        );
+      })();
+    </script>
     <script type="module" src="/src/main.jsx"></script>
   </body>
 </html>

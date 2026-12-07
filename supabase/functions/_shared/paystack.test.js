@@ -6,17 +6,20 @@ describe('resolveCallbackOrigin', () => {
     expect(resolveCallbackOrigin('https://smokeyhutdelight.com')).toBe('https://smokeyhutdelight.com');
     expect(resolveCallbackOrigin('https://www.smokeyhutdelight.com')).toBe('https://www.smokeyhutdelight.com');
     expect(resolveCallbackOrigin('https://smokeyhut-delight.web.app')).toBe('https://smokeyhut-delight.web.app');
+    expect(resolveCallbackOrigin('https://smokeyhut-redesign.pages.dev')).toBe('https://smokeyhut-redesign.pages.dev');
+    expect(resolveCallbackOrigin('https://redesign.smokeyhutdelight.com')).toBe('https://redesign.smokeyhutdelight.com');
+    expect(resolveCallbackOrigin('https://main.smokeyhut-redesign.pages.dev')).toBe('https://main.smokeyhut-redesign.pages.dev');
   });
   it('accepts localhost with any port (dev)', () => {
     expect(resolveCallbackOrigin('http://localhost:5173')).toBe('http://localhost:5173');
     expect(resolveCallbackOrigin('http://localhost:4000')).toBe('http://localhost:4000');
   });
   it('falls back to the primary domain for anything else', () => {
-    expect(resolveCallbackOrigin('https://evil.example.com')).toBe('https://smokeyhutdelight.com');
-    expect(resolveCallbackOrigin('http://smokeyhutdelight.com')).toBe('https://smokeyhutdelight.com'); // http on prod → not allowlisted
-    expect(resolveCallbackOrigin(null)).toBe('https://smokeyhutdelight.com');
-    expect(resolveCallbackOrigin(undefined)).toBe('https://smokeyhutdelight.com');
-    expect(resolveCallbackOrigin('')).toBe('https://smokeyhutdelight.com');
+    expect(resolveCallbackOrigin('https://evil.example.com')).toBe('https://www.smokeyhutdelight.com');
+    expect(resolveCallbackOrigin('http://smokeyhutdelight.com')).toBe('https://www.smokeyhutdelight.com'); // http on prod → not allowlisted
+    expect(resolveCallbackOrigin(null)).toBe('https://www.smokeyhutdelight.com');
+    expect(resolveCallbackOrigin(undefined)).toBe('https://www.smokeyhutdelight.com');
+    expect(resolveCallbackOrigin('')).toBe('https://www.smokeyhutdelight.com');
   });
 });
 

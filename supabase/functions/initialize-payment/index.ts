@@ -14,10 +14,17 @@ const SERVICE_KEY         = (Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '').tr
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-correlation-id',
 };
-const json = (status: number, body: unknown) =>
-  new Response(JSON.stringify(body), { status, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+const json = (status: number, body: unknown, correlationId?: string) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      ...corsHeaders,
+      'Content-Type': 'application/json',
+      ...(correlationId ? { 'X-Correlation-Id': correlationId } : {}),
+    },
+  });
 
 serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
@@ -35,7 +42,11 @@ serve(async (req) => {
   let body: any;
   try { body = await req.json(); } catch { return json(400, { error: 'Bad JSON' }); }
   const orderId = body?.order_id;
-  if (!orderId || typeof orderId !== 'string') return json(400, { error: 'Missing order_id' });
+  const correlationId =
+    (typeof req.headers.get('x-correlation-id') === 'string' && req.headers.get('x-correlation-id')?.trim()) ||
+    (typeof body?.correlation_id === 'string' && body.correlation_id.trim()) ||
+    crypto.randomUUID();
+  if (!orderId || typeof orderId !== 'string') return json(400, { error: 'Missing order_id' }, correlationId);
 
   const db = createClient(SUPABASE_URL, SERVICE_KEY);
   const { data: order, error } = await db
@@ -60,7 +71,7 @@ serve(async (req) => {
         email: order.customer_email,
         amount: Math.round(Number(order.total) * 100),
         callback_url: `${origin}/payment/success`,
-        metadata: { order_id: order.id },
+        metadata: { order_id: order.id, correlation_id: correlationId },
       }),
     });
     data = await res.json();
@@ -82,5 +93,6 @@ serve(async (req) => {
     return json(500, { error: 'Could not record payment reference' });
   }
 
-  return json(200, { authorization_url: data.data.authorization_url, reference: data.data.reference });
+  console.log('[initialize-payment] initialized', { order_id: order.id, correlation_id: correlationId, reference: data.data.reference });
+  return json(200, { authorization_url: data.data.authorization_url, reference: data.data.reference, correlation_id: correlationId }, correlationId);
 });

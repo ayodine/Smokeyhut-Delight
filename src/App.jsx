@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
+import { QueryClientProvider } from '@tanstack/react-query';
 import { AlertCircle, X } from 'lucide-react';
+import { queryClient } from './lib/queryClient';
 import { trackPageView } from './lib/analytics';
 import { initAttribution } from './lib/attribution';
 
@@ -15,19 +17,37 @@ import { CustomerAuthProvider } from './context/CustomerAuthContext';
 import { CartProvider } from './context/CartContext';
 import { ToastProvider } from './context/ToastContext';
 import { SettingsProvider } from './context/SettingsContext';
+import { PwaInstallProvider } from './context/PwaInstallContext';
 
-// Components (eager — needed for storefront shell)
+// Components (eager — needed for storefront PWA shell)
 import Navbar from './components/Navbar';
-import CartSidebar from './components/CartSidebar';
-import Footer from './components/Footer';
+import PwaInstallSheet from './components/PwaInstallSheet';
+import PopupBannerOverlay from './components/PopupBannerOverlay';
+import SplashOverlay from './components/SplashOverlay';
+import OfflineBanner from './components/OfflineBanner';
+import { readSavedDeliveryZone } from './components/DeliveryAreaSheet';
+import { hasCompletedOnboarding } from './lib/onboardingProfile';
+import { useIsDesktop } from './hooks/useIsDesktop';
+import DesktopLayout from './components/desktop/DesktopLayout';
+import DesktopFlowFrame from './components/desktop/DesktopFlowFrame';
+import DesktopHome from './pages/storefront/desktop/DesktopHome';
+import DesktopShop from './pages/storefront/desktop/DesktopShop';
 import ProtectedRoute from './components/ProtectedRoute';
 
-// Storefront Pages (eager — user-facing, prefetch already running)
+// Storefront PWA Pages (eager — user-facing, prefetch already running)
 import Home from './pages/storefront/Home';
+import OnboardingAddress from './pages/storefront/OnboardingAddress';
+import OnboardingAddressDetails from './pages/storefront/OnboardingAddressDetails';
+import OnboardingSignUp from './pages/storefront/OnboardingSignUp';
+import OnboardingLogin from './pages/storefront/OnboardingLogin';
+import AddressInfo from './pages/storefront/AddressInfo';
 import Shop from './pages/storefront/Shop';
 import CartPage from './pages/storefront/Cart';
 import Checkout from './pages/storefront/Checkout';
 import PaymentSuccess from './pages/storefront/PaymentSuccess';
+import StorefrontOrders from './pages/storefront/Orders';
+import StorefrontOrderDetail from './pages/storefront/OrderDetail';
+import StorefrontTrackOrder from './pages/storefront/TrackOrder';
 import About from './pages/storefront/About';
 import FAQ from './pages/storefront/FAQ';
 import Contact from './pages/storefront/Contact';
@@ -35,6 +55,7 @@ import StoreRules from './pages/storefront/StoreRules';
 import Privacy from './pages/storefront/Privacy';
 import Refund from './pages/storefront/Refund';
 import Account from './pages/storefront/Account';
+import DesignSystemShowcase from './pages/storefront/DesignSystemShowcase';
 
 // Dashboard Pages (lazy — only loaded when admin navigates to /admin)
 const Login         = lazy(() => import('./pages/dashboard/Login'));
@@ -187,39 +208,98 @@ function StoreHostRedirect() {
 }
 
 function StorefrontLayout() {
-  const [cartOpen, setCartOpen] = useState(false);
+  const location = useLocation();
+  const isDesktop = useIsDesktop();
+  const [splashVisible, setSplashVisible] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    const isHoldMode = new URLSearchParams(window.location.search).get('splash') === 'hold';
+    if (isHoldMode) return true;
+    try {
+      return window.sessionStorage.getItem('smokeyhut_splash_shown') !== '1';
+    } catch {
+      return true;
+    }
+  });
+
+  const handleSplashComplete = () => {
+    try {
+      window.sessionStorage.setItem('smokeyhut_splash_shown', '1');
+    } catch {
+      // ignore storage errors
+    }
+    setSplashVisible(false);
+  };
+
+  const isFirstTimeVisitor = !readSavedDeliveryZone() && !hasCompletedOnboarding();
+
+  if (isDesktop) {
+    return (
+      <DesktopLayout>
+        <Routes>
+          <Route index element={<DesktopHome />} />
+          <Route path="onboarding" element={<DesktopFlowFrame><OnboardingAddress /></DesktopFlowFrame>} />
+          <Route path="onboarding/address-details" element={<DesktopFlowFrame><OnboardingAddressDetails /></DesktopFlowFrame>} />
+          <Route path="onboarding/signup" element={<DesktopFlowFrame><OnboardingSignUp /></DesktopFlowFrame>} />
+          <Route path="onboarding/login" element={<DesktopFlowFrame><OnboardingLogin /></DesktopFlowFrame>} />
+          <Route path="address" element={<DesktopFlowFrame><AddressInfo /></DesktopFlowFrame>} />
+          <Route path="shop" element={<DesktopShop />} />
+          <Route path="menu" element={<DesktopShop isMenuRoute />} />
+          <Route path="cart" element={<DesktopFlowFrame><CartPage /></DesktopFlowFrame>} />
+          <Route path="checkout" element={<DesktopFlowFrame><Checkout /></DesktopFlowFrame>} />
+          <Route path="payment/success" element={<DesktopFlowFrame><PaymentSuccess /></DesktopFlowFrame>} />
+          <Route path="orders" element={<DesktopFlowFrame><StorefrontOrders /></DesktopFlowFrame>} />
+          <Route path="orders/:orderId" element={<DesktopFlowFrame><StorefrontOrderDetail /></DesktopFlowFrame>} />
+          <Route path="orders/:orderId/track" element={<DesktopFlowFrame><StorefrontTrackOrder /></DesktopFlowFrame>} />
+          <Route path="about" element={<div className="desktop-editorial-page"><About /></div>} />
+          <Route path="faq" element={<div className="desktop-editorial-page"><FAQ /></div>} />
+          <Route path="contact" element={<div className="desktop-editorial-page"><Contact /></div>} />
+          <Route path="store-rules" element={<div className="desktop-editorial-page"><StoreRules /></div>} />
+          <Route path="privacy" element={<div className="desktop-editorial-page"><Privacy /></div>} />
+          <Route path="refund" element={<div className="desktop-editorial-page"><Refund /></div>} />
+          <Route path="account" element={<DesktopFlowFrame><Account /></DesktopFlowFrame>} />
+          <Route path="design-system" element={<div className="desktop-editorial-page"><DesignSystemShowcase /></div>} />
+        </Routes>
+        <PopupBannerOverlay isDesktop />
+      </DesktopLayout>
+    );
+  }
+
   return (
-    <>
-      <Navbar onCartOpen={() => setCartOpen(true)} />
-      <CartSidebar isOpen={cartOpen} onClose={() => setCartOpen(false)} />
-      <Routes>
-        <Route index element={<Home />} />
-        <Route path="shop" element={<Shop />} />
-        <Route path="cart" element={<CartPage />} />
-        <Route path="checkout" element={<Checkout />} />
-        <Route path="payment/success" element={<PaymentSuccess />} />
-        <Route path="about" element={<About />} />
-        <Route path="faq" element={<FAQ />} />
-        <Route path="contact" element={<Contact />} />
-        <Route path="store-rules" element={<StoreRules />} />
-        <Route path="privacy" element={<Privacy />} />
-        <Route path="refund" element={<Refund />} />
-        <Route path="account" element={<Account />} />
-      </Routes>
-      <Footer />
-      <a
-        href="https://wa.me/2348141748281"
-        target="_blank"
-        rel="noopener noreferrer"
-        className="wa-bubble"
-        aria-label="Chat with us on WhatsApp"
-      >
-        <svg viewBox="0 0 24 24" fill="currentColor" width="28" height="28" aria-hidden="true">
-          <path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347z"/>
-          <path d="M12 0C5.373 0 0 5.373 0 12c0 2.123.554 4.117 1.523 5.847L.057 23.617a.5.5 0 0 0 .612.612l5.808-1.456A11.945 11.945 0 0 0 12 24c6.627 0 12-5.373 12-12S18.627 0 12 0zm0 22c-1.9 0-3.68-.498-5.22-1.37l-.374-.214-3.878.972.99-3.808-.234-.388A9.956 9.956 0 0 1 2 12C2 6.477 6.477 2 12 2s10 4.477 10 10-4.477 10-10 10z"/>
-        </svg>
-      </a>
-    </>
+    <div className="pwa-app-outer">
+      <div className="pwa-app-shell">
+        <OfflineBanner />
+        <Routes>
+          <Route index element={isFirstTimeVisitor ? <Navigate to="/onboarding" replace /> : <Home />} />
+          <Route path="onboarding" element={<OnboardingAddress />} />
+          <Route path="onboarding/address-details" element={<OnboardingAddressDetails />} />
+          <Route path="onboarding/signup" element={<OnboardingSignUp />} />
+          <Route path="onboarding/login" element={<OnboardingLogin />} />
+          <Route path="address" element={<AddressInfo />} />
+          <Route path="shop" element={<Shop />} />
+          <Route path="menu" element={<Suspense fallback={<AdminLoader />}><MenuPage /></Suspense>} />
+          <Route path="cart" element={<CartPage />} />
+          <Route path="checkout" element={<Checkout />} />
+          <Route path="payment/success" element={<PaymentSuccess />} />
+          <Route path="orders" element={<StorefrontOrders />} />
+          <Route path="orders/:orderId" element={<StorefrontOrderDetail />} />
+          <Route path="orders/:orderId/track" element={<StorefrontTrackOrder />} />
+          <Route path="about" element={<About />} />
+          <Route path="faq" element={<FAQ />} />
+          <Route path="contact" element={<Contact />} />
+          <Route path="store-rules" element={<StoreRules />} />
+          <Route path="privacy" element={<Privacy />} />
+          <Route path="refund" element={<Refund />} />
+          <Route path="account" element={<Account />} />
+          <Route path="design-system" element={<DesignSystemShowcase />} />
+        </Routes>
+        <Navbar />
+        <SplashOverlay visible={!isDesktop && splashVisible} onComplete={handleSplashComplete} />
+        <PopupBannerOverlay isDesktop={false} blocked={splashVisible} />
+        {!location.pathname.startsWith('/payment') && !location.pathname.startsWith('/onboarding') && (
+          <PwaInstallSheet />
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -387,12 +467,14 @@ function EmergencyNoticeModal() {
 
 export default function App() {
   return (
-    <BrowserRouter>
-      <SettingsProvider>
+    <QueryClientProvider client={queryClient}>
+      <BrowserRouter>
+        <SettingsProvider>
         <AuthProvider>
           <CustomerAuthProvider>
           <CartProvider>
             <ToastProvider>
+              <PwaInstallProvider>
               <ScrollToTop />
               <StoreHostRedirect />
               <EmergencyNoticeModal />
@@ -438,21 +520,16 @@ export default function App() {
                   <Route path="settings" element={<Suspense fallback={<DashSubLoader />}><Settings /></Suspense>} />
                 </Route>
 
-                {/* Menu — standalone, no StorefrontLayout wrapper */}
-                <Route path="/menu" element={
-                  <Suspense fallback={<AdminLoader />}>
-                    <MenuPage />
-                  </Suspense>
-                } />
-
-                {/* Storefront */}
+                {/* Storefront (includes /menu & /orders in unified shell) */}
                 <Route path="/*" element={<StorefrontLayout />} />
               </Routes>
+              </PwaInstallProvider>
             </ToastProvider>
           </CartProvider>
           </CustomerAuthProvider>
         </AuthProvider>
       </SettingsProvider>
     </BrowserRouter>
+    </QueryClientProvider>
   );
 }

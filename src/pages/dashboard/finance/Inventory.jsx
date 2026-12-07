@@ -12,6 +12,12 @@ import CustomSelect from '../../../components/CustomSelect';
 import ConfirmModal from '../../../components/ConfirmModal';
 import PremiumDateInput from '../../../components/PremiumDateInput';
 import BulkActionBar from '../../../components/BulkActionBar';
+import {
+  INVENTORY_UNITS,
+  PRODUCTION_CATEGORIES,
+  convertInventoryUnit,
+  canConvertInventoryUnit,
+} from '../../../lib/inventoryUnits';
 
 const fmt   = v => `₦${Number(v || 0).toLocaleString('en-NG')}`;
 const num   = v => Number(v) || 0;
@@ -21,7 +27,7 @@ const firstOfMonth = () => {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-01`;
 };
 
-const UNITS = ['units', 'kg', 'g', 'litres', 'ml', 'bags', 'packs', 'pieces', 'bottles', 'rolls', 'crates', 'boxes'];
+const UNITS = INVENTORY_UNITS;
 const EMPTY_ITEM = { name: '', unit: 'units', unit_cost: '', low_stock_threshold: '5' };
 const EMPTY_MOV  = { item_id: '', type: 'IN', quantity: '', reference: '', note: '' };
 
@@ -105,6 +111,33 @@ export default function Inventory() {
   const [movFrom, setMovFrom] = useState('');
   const [movTo,   setMovTo]   = useState('');
   const [movLoading, setMovLoading] = useState(false);
+  const [movHasMore, setMovHasMore] = useState(false);
+  const [movCursor, setMovCursor] = useState(null);
+  const [movLoadingMore, setMovLoadingMore] = useState(false);
+
+  // ── Recipes & Production Batches (Grill + Foods BOM) ─────────────────────────
+  const [prodCatFilter, setProdCatFilter] = useState('foods');
+  const [recipesLoading, setRecipesLoading] = useState(false);
+  const [menuProducts, setMenuProducts] = useState([]);
+  const [allIngredients, setAllIngredients] = useState([]);
+  const [recipes, setRecipes] = useState([]);
+  const [batches, setBatches] = useState([]);
+  const [recipeForm, setRecipeForm] = useState({
+    product_id: '',
+    ingredient_item_id: '',
+    qty_per_unit: '',
+    recipe_unit: 'g',
+    yield_units: '1',
+    notes: '',
+  });
+  const [savingRecipe, setSavingRecipe] = useState(false);
+  const [batchForm, setBatchForm] = useState({
+    batch_code: '',
+    category: 'foods',
+    batch_date: today(),
+    notes: '',
+  });
+  const [savingBatch, setSavingBatch] = useState(false);
 
   // ── Report ───────────────────────────────────────────────────────────────────
   const [reportFrom, setReportFrom] = useState(firstOfMonth());
@@ -129,9 +162,44 @@ export default function Inventory() {
     setStockMap(map);
   };
 
-  const fetchMovements = async () => {
-    setMovLoading(true);
+  const fetchMovements = async (cursor = null) => {
+    const isLoadMore = Boolean(cursor);
+    if (isLoadMore) setMovLoadingMore(true);
+    else setMovLoading(true);
+
     const gIds = new Set(items.filter(i => i.category === group).map(i => i.id));
+    const useKeysetRpc = movTypeFilter === 'all' && !movFrom && !movTo;
+
+    if (useKeysetRpc) {
+      const { data: rpcData, error: rpcErr } = await supabase.rpc('get_inventory_movements_page', {
+        p_item_id: movItemFilter !== 'all' ? movItemFilter : null,
+        p_cursor_created_at: cursor?.created_at || null,
+        p_cursor_id: cursor?.id || null,
+        p_limit: 50,
+      });
+
+      if (!rpcErr && rpcData && Array.isArray(rpcData.rows)) {
+        const mapped = rpcData.rows.map(r => ({
+          ...r,
+          inventory_items: { name: r.item_name, unit: r.item_unit },
+        }));
+        const filtered = mapped.filter(m => gIds.size === 0 || gIds.has(m.item_id));
+        if (isLoadMore) setMovements(prev => [...prev, ...filtered]);
+        else setMovements(filtered);
+
+        setMovHasMore(Boolean(rpcData.has_more));
+        if (rpcData.rows.length > 0) {
+          const last = rpcData.rows[rpcData.rows.length - 1];
+          setMovCursor({ created_at: last.created_at, id: last.id });
+        } else if (!isLoadMore) {
+          setMovCursor(null);
+        }
+
+        setMovLoading(false);
+        setMovLoadingMore(false);
+        return;
+      }
+    }
 
     let q = supabase
       .from('inventory_movements')
@@ -139,12 +207,108 @@ export default function Inventory() {
       .order('created_at', { ascending: false })
       .limit(200);
     if (movTypeFilter !== 'all') q = q.eq('type', movTypeFilter);
-    if (movItemFilter !== 'all' && gIds.has(Number(movItemFilter))) q = q.eq('item_id', movItemFilter);
+    if (movItemFilter !== 'all' && (gIds.size === 0 || gIds.has(movItemFilter))) q = q.eq('item_id', movItemFilter);
     if (movFrom) q = q.gte('created_at', movFrom + 'T00:00:00');
     if (movTo)   q = q.lte('created_at', movTo   + 'T23:59:59');
     const { data } = await q;
     setMovements((data || []).filter(m => gIds.size === 0 || gIds.has(m.item_id)));
+    setMovHasMore(false);
+    setMovCursor(null);
     setMovLoading(false);
+    setMovLoadingMore(false);
+  };
+
+  const fetchRecipesAndBatches = async () => {
+    setRecipesLoading(true);
+    try {
+      const [prodsRes, ingRes, recRes, batchRes] = await Promise.all([
+        supabase.from('products').select('id, name, category, category_id, price, is_active, is_mock').is('deleted_at', null).order('name'),
+        supabase.from('inventory_items').select('id, name, unit, unit_cost, category').eq('is_active', true).order('name'),
+        supabase.from('product_recipes').select('id, product_id, ingredient_item_id, qty_per_unit, recipe_unit, yield_units, notes').order('created_at', { ascending: false }),
+        supabase.from('production_batches').select('id, batch_code, category, batch_date, status, notes, created_at').order('created_at', { ascending: false }).limit(30),
+      ]);
+      if (!prodsRes.error && prodsRes.data) setMenuProducts(prodsRes.data);
+      if (!ingRes.error && ingRes.data) setAllIngredients(ingRes.data);
+      if (!recRes.error && recRes.data) setRecipes(recRes.data);
+      if (!batchRes.error && batchRes.data) setBatches(batchRes.data);
+    } catch (err) {
+      console.error('[Inventory] Failed loading recipes/batches:', err);
+    }
+    setRecipesLoading(false);
+  };
+
+  const saveRecipeRow = async () => {
+    if (!recipeForm.product_id || !recipeForm.ingredient_item_id) {
+      return showToast('Missing fields', 'Select both a menu product and an ingredient.', 'error');
+    }
+    const qty = Number(recipeForm.qty_per_unit);
+    const yieldUnits = Number(recipeForm.yield_units) || 1;
+    if (!(qty > 0)) return showToast('Invalid quantity', 'Enter a positive recipe quantity.', 'error');
+
+    const ing = allIngredients.find(i => i.id === recipeForm.ingredient_item_id);
+    if (ing && !canConvertInventoryUnit(recipeForm.recipe_unit, ing.unit)) {
+      return showToast(
+        'Incompatible unit',
+        `Cannot convert ${recipeForm.recipe_unit} to stock unit ${ing.unit} for ${ing.name}.`,
+        'error'
+      );
+    }
+
+    setSavingRecipe(true);
+    const { error } = await supabase
+      .from('product_recipes')
+      .upsert(
+        {
+          product_id: Number(recipeForm.product_id),
+          ingredient_item_id: recipeForm.ingredient_item_id,
+          qty_per_unit: qty,
+          recipe_unit: recipeForm.recipe_unit,
+          yield_units: yieldUnits,
+          notes: recipeForm.notes.trim() || null,
+        },
+        { onConflict: 'product_id,ingredient_item_id' }
+      );
+    setSavingRecipe(false);
+    if (error) return showToast('Error saving recipe: ' + error.message, '', 'error');
+    showToast('Recipe ingredient saved', '', 'success');
+    setRecipeForm(f => ({ ...f, qty_per_unit: '', notes: '' }));
+    await fetchRecipesAndBatches();
+  };
+
+  const deleteRecipeRow = async (id) => {
+    const { error } = await supabase.from('product_recipes').delete().eq('id', id);
+    if (error) return showToast('Error deleting recipe row: ' + error.message, '', 'error');
+    showToast('Recipe ingredient removed', '', 'success');
+    await fetchRecipesAndBatches();
+  };
+
+  const createBatch = async () => {
+    const code = (batchForm.batch_code.trim() || `${batchForm.category.toUpperCase()}-${today().replace(/-/g, '')}-${String(batches.length + 1).padStart(2, '0')}`);
+    setSavingBatch(true);
+    const { error } = await supabase.from('production_batches').insert({
+      batch_code: code,
+      category: batchForm.category || 'foods',
+      batch_date: batchForm.batch_date || today(),
+      status: 'open',
+      notes: batchForm.notes.trim() || null,
+      created_by: user?.id || null,
+    });
+    setSavingBatch(false);
+    if (error) return showToast('Error creating batch: ' + error.message, '', 'error');
+    showToast('Production batch created', code, 'success');
+    setBatchForm(f => ({ ...f, batch_code: '', notes: '' }));
+    await fetchRecipesAndBatches();
+  };
+
+  const updateBatchStatus = async (batchId, nextStatus) => {
+    const updatePayload = {
+      status: nextStatus,
+      closed_at: nextStatus === 'closed' ? new Date().toISOString() : null,
+    };
+    const { error } = await supabase.from('production_batches').update(updatePayload).eq('id', batchId);
+    if (error) return showToast('Error updating batch: ' + error.message, '', 'error');
+    showToast(`Batch marked ${nextStatus.replace('_', ' ')}`, '', 'success');
+    await fetchRecipesAndBatches();
   };
 
   const fetchItemDetail = async (item) => {
@@ -169,7 +333,8 @@ export default function Inventory() {
   }, [group]);
 
   useEffect(() => {
-    if (tab === 'movements') fetchMovements();
+    if (tab === 'movements') fetchMovements(null);
+    if (tab === 'recipes') fetchRecipesAndBatches();
   }, [tab, group]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
@@ -216,7 +381,7 @@ export default function Inventory() {
     setMovForm(EMPTY_MOV);
     await fetchItemsAndStock();
     if (detailItem?.id === item_id) await fetchItemDetail(detailItem);
-    if (tab === 'movements') await fetchMovements();
+    if (tab === 'movements') await fetchMovements(null);
   };
 
   // ─── Save item ───────────────────────────────────────────────────────────────
@@ -372,6 +537,7 @@ export default function Inventory() {
           { id: 'movements', label: 'Movements', icon: <ClipboardList size={14} /> },
           { id: 'report',    label: 'Report',    icon: <BarChart2 size={14} /> },
           { id: 'catalog',   label: 'Catalog',   icon: <Archive size={14} /> },
+          { id: 'recipes',   label: 'Recipes & Batches', icon: <ClipboardList size={14} /> },
         ].map(t => (
           <button key={t.id} style={{ ...pill(tab === t.id), display: 'flex', alignItems: 'center', gap: 6 }} onClick={() => setTab(t.id)}>
             {t.icon} {t.label}
@@ -518,7 +684,7 @@ export default function Inventory() {
             <PremiumDateInput value={movFrom} onChange={e => setMovFrom(e.target.value)} style={{ width: '160px' }} />
             <span style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>→</span>
             <PremiumDateInput value={movTo} onChange={e => setMovTo(e.target.value)} style={{ width: '160px' }} />
-            <button onClick={fetchMovements}
+            <button onClick={() => fetchMovements(null)}
               style={{ padding: '7px 14px', borderRadius: 8, border: '1px solid var(--border-subtle)', background: 'var(--black2)', color: 'var(--text)', fontWeight: 700, fontSize: '0.83rem', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 5 }}>
               {movLoading ? <Loader2 size={13} className="spin" /> : <Filter size={13} />} Apply
             </button>
@@ -573,6 +739,18 @@ export default function Inventory() {
                     })}
                   </tbody>
                 </table>
+              </div>
+            )}
+            {movHasMore && (
+              <div style={{ padding: '14px 16px', borderTop: '1px solid var(--border-subtle)', display: 'flex', justifyContent: 'center' }}>
+                <button
+                  onClick={() => fetchMovements(movCursor)}
+                  disabled={movLoadingMore}
+                  style={{ padding: '9px 18px', borderRadius: 8, border: '1px solid var(--border-subtle)', background: 'var(--black2)', color: 'var(--text)', fontWeight: 700, fontSize: '0.83rem', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                >
+                  {movLoadingMore ? <Loader2 size={14} className="spin" /> : null}
+                  {movLoadingMore ? 'Loading more…' : 'Load More Movements'}
+                </button>
               </div>
             )}
           </div>
@@ -749,6 +927,284 @@ export default function Inventory() {
           actions={[{ type: 'delete', onClick: handleBulkDelete }]}
         />
       )}
+
+      {/* ══════════════════════════════════════════════════════════════════════
+          TAB: RECIPES & PRODUCTION BATCHES (Grill + Foods BOM)
+         ══════════════════════════════════════════════════════════════════════ */}
+      {tab === 'recipes' && (() => {
+        const filteredProducts = menuProducts.filter(p => {
+          if (prodCatFilter === 'all') return true;
+          const cat = String(p.category_id || p.category || '').toLowerCase();
+          return cat === prodCatFilter;
+        });
+        const filteredProductMap = new Map(menuProducts.map(p => [p.id, p]));
+        const ingMap = new Map(allIngredients.map(i => [i.id, i]));
+        const visibleRecipes = recipes.filter(r => {
+          if (prodCatFilter === 'all') return true;
+          const p = filteredProductMap.get(r.product_id);
+          return p && String(p.category_id || p.category || '').toLowerCase() === prodCatFilter;
+        });
+        const visibleBatches = batches.filter(b => prodCatFilter === 'all' || String(b.category || 'foods').toLowerCase() === prodCatFilter);
+        const selectedIngredient = ingMap.get(recipeForm.ingredient_item_id);
+        let liveConverted = null;
+        let unitCompatError = '';
+        if (selectedIngredient && recipeForm.qty_per_unit) {
+          try {
+            const perUnit = convertInventoryUnit(
+              Number(recipeForm.qty_per_unit) / (Number(recipeForm.yield_units) || 1),
+              recipeForm.recipe_unit,
+              selectedIngredient.unit
+            );
+            liveConverted = `${perUnit.toLocaleString('en-NG', { maximumFractionDigits: 4 })} ${selectedIngredient.unit} per sold unit`;
+          } catch (err) {
+            unitCompatError = err.message;
+          }
+        }
+
+        return (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+            {/* Menu & Production Category Filter (includes Foods / Rice Dishes) */}
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              {PRODUCTION_CATEGORIES.map(c => (
+                <button
+                  key={c.id}
+                  onClick={() => {
+                    setProdCatFilter(c.id);
+                    if (c.id !== 'all') setBatchForm(f => ({ ...f, category: c.id }));
+                  }}
+                  style={pill(prodCatFilter === c.id)}
+                >
+                  {c.label}
+                </button>
+              ))}
+            </div>
+
+            {recipesLoading ? (
+              <div className="dash-card" style={{ padding: 32, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 10, color: 'var(--text-muted)' }}>
+                <Loader2 size={18} className="spin" /> Loading recipes &amp; production batches…
+              </div>
+            ) : (
+              <>
+                {/* BOM Recipe Builder */}
+                {canManage && (
+                  <div className="dash-card" style={{ padding: 18 }}>
+                    <div style={{ fontWeight: 800, fontSize: '0.95rem', marginBottom: 12 }}>
+                      Add / Update Product Recipe BOM
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 10, marginBottom: 10 }}>
+                      <CustomSelect
+                        value={recipeForm.product_id}
+                        onChange={e => setRecipeForm(f => ({ ...f, product_id: e.target.value }))}
+                        options={[
+                          { value: '', label: 'Select Menu Product…' },
+                          ...(filteredProducts.length > 0 ? filteredProducts : menuProducts).map(p => ({
+                            value: String(p.id),
+                            label: `${p.name}${p.is_mock ? ' (Preview)' : ''}`,
+                          })),
+                        ]}
+                      />
+                      <CustomSelect
+                        value={recipeForm.ingredient_item_id}
+                        onChange={e => {
+                          const ing = ingMap.get(e.target.value);
+                          setRecipeForm(f => ({
+                            ...f,
+                            ingredient_item_id: e.target.value,
+                            recipe_unit: ing?.unit || f.recipe_unit,
+                          }));
+                        }}
+                        options={[
+                          { value: '', label: 'Select Ingredient…' },
+                          ...allIngredients.map(i => ({ value: i.id, label: `${i.name} (${i.unit})` })),
+                        ]}
+                      />
+                      <input
+                        type="number"
+                        step="any"
+                        placeholder="Qty per batch/unit"
+                        value={recipeForm.qty_per_unit}
+                        onChange={e => setRecipeForm(f => ({ ...f, qty_per_unit: e.target.value }))}
+                        style={INPUT_S}
+                      />
+                      <CustomSelect
+                        value={recipeForm.recipe_unit}
+                        onChange={e => setRecipeForm(f => ({ ...f, recipe_unit: e.target.value }))}
+                        options={UNITS.map(u => ({ value: u, label: u }))}
+                      />
+                      <input
+                        type="number"
+                        step="any"
+                        min="1"
+                        placeholder="Yield units (e.g. 1)"
+                        value={recipeForm.yield_units}
+                        onChange={e => setRecipeForm(f => ({ ...f, yield_units: e.target.value }))}
+                        style={INPUT_S}
+                      />
+                    </div>
+                    <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <div style={{ fontSize: '0.8rem', color: unitCompatError ? '#ef4444' : '#16a34a', fontWeight: 700 }}>
+                        {unitCompatError || (liveConverted ? `Deduction preview: ${liveConverted}` : 'Unit conversions supported: g ↔ kg, ml ↔ litres ↔ cl, pcs ↔ units.')}
+                      </div>
+                      <button
+                        className="btn-primary"
+                        onClick={saveRecipeRow}
+                        disabled={savingRecipe || Boolean(unitCompatError)}
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '9px 16px', fontSize: '0.84rem' }}
+                      >
+                        {savingRecipe ? <Loader2 size={14} className="spin" /> : <Plus size={14} />}
+                        Save Recipe Line
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Product Recipes Table */}
+                <div className="dash-card">
+                  <div style={{ padding: '14px 18px', borderBottom: '1px solid var(--border-subtle)', fontWeight: 800, fontSize: '0.92rem' }}>
+                    Product Recipes ({visibleRecipes.length})
+                  </div>
+                  {visibleRecipes.length === 0 ? (
+                    <div style={{ padding: 28, textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+                      No recipe lines configured for this category yet.
+                    </div>
+                  ) : (
+                    <div style={{ overflowX: 'auto' }}>
+                      <table className="dash-table">
+                        <thead>
+                          <tr>
+                            <th>Menu Product</th>
+                            <th>Ingredient</th>
+                            <th style={{ textAlign: 'right' }}>Recipe Qty</th>
+                            <th style={{ textAlign: 'right' }}>Yield</th>
+                            <th style={{ textAlign: 'right' }}>Converted Stock Use</th>
+                            {canDelete && <th style={{ width: 60 }}></th>}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {visibleRecipes.map(r => {
+                            const prod = filteredProductMap.get(r.product_id);
+                            const ing = ingMap.get(r.ingredient_item_id);
+                            let convertedLabel = '—';
+                            if (ing) {
+                              try {
+                                const conv = convertInventoryUnit(Number(r.qty_per_unit) / (Number(r.yield_units) || 1), r.recipe_unit, ing.unit);
+                                convertedLabel = `${conv.toLocaleString('en-NG', { maximumFractionDigits: 4 })} ${ing.unit}`;
+                              } catch {
+                                convertedLabel = 'Incompatible unit';
+                              }
+                            }
+                            return (
+                              <tr key={r.id}>
+                                <td style={{ fontWeight: 700 }}>{prod?.name || `#${r.product_id}`}</td>
+                                <td>{ing?.name || r.ingredient_item_id}</td>
+                                <td style={{ textAlign: 'right' }}>{Number(r.qty_per_unit)} {r.recipe_unit}</td>
+                                <td style={{ textAlign: 'right' }}>{Number(r.yield_units || 1)}</td>
+                                <td style={{ textAlign: 'right', fontWeight: 700, color: '#16a34a' }}>{convertedLabel}</td>
+                                {canDelete && (
+                                  <td style={{ textAlign: 'right' }}>
+                                    <button onClick={() => deleteRecipeRow(r.id)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#ef4444' }}>
+                                      <Trash2 size={14} />
+                                    </button>
+                                  </td>
+                                )}
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                {/* Production Batches Manager */}
+                <div className="dash-card">
+                  <div style={{ padding: '14px 18px', borderBottom: '1px solid var(--border-subtle)', display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', justifyContent: 'space-between' }}>
+                    <span style={{ fontWeight: 800, fontSize: '0.92rem' }}>Production Batches ({visibleBatches.length})</span>
+                    {canManage && (
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                        <input
+                          type="text"
+                          placeholder="Batch code (auto if blank)"
+                          value={batchForm.batch_code}
+                          onChange={e => setBatchForm(f => ({ ...f, batch_code: e.target.value.toUpperCase() }))}
+                          style={{ ...INPUT_S, width: 190, padding: '8px 12px', fontSize: '0.82rem' }}
+                        />
+                        <PremiumDateInput
+                          value={batchForm.batch_date}
+                          onChange={e => setBatchForm(f => ({ ...f, batch_date: e.target.value }))}
+                          style={{ width: 150 }}
+                        />
+                        <button
+                          className="btn-primary"
+                          onClick={createBatch}
+                          disabled={savingBatch}
+                          style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '8px 14px', fontSize: '0.82rem' }}
+                        >
+                          {savingBatch ? <Loader2 size={14} className="spin" /> : <Plus size={14} />}
+                          New Batch
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  {visibleBatches.length === 0 ? (
+                    <div style={{ padding: 28, textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+                      No production batches recorded for this category yet.
+                    </div>
+                  ) : (
+                    <div style={{ overflowX: 'auto' }}>
+                      <table className="dash-table">
+                        <thead>
+                          <tr>
+                            <th>Batch Code</th>
+                            <th>Category</th>
+                            <th>Date</th>
+                            <th>Status</th>
+                            {canManage && <th style={{ textAlign: 'right' }}>Actions</th>}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {visibleBatches.map(b => (
+                            <tr key={b.id}>
+                              <td style={{ fontWeight: 800 }}>{b.batch_code}</td>
+                              <td style={{ textTransform: 'capitalize' }}>{b.category}</td>
+                              <td>{b.batch_date}</td>
+                              <td>
+                                <span style={{
+                                  display: 'inline-block', padding: '3px 10px', borderRadius: 999, fontSize: '0.74rem', fontWeight: 800,
+                                  background: b.status === 'closed' ? 'rgba(34,197,94,0.14)' : b.status === 'in_progress' ? 'rgba(245,158,11,0.15)' : 'rgba(99,102,241,0.14)',
+                                  color: b.status === 'closed' ? '#16a34a' : b.status === 'in_progress' ? '#d97706' : '#4f46e5',
+                                }}>
+                                  {b.status}
+                                </span>
+                              </td>
+                              {canManage && (
+                                <td style={{ textAlign: 'right' }}>
+                                  <div style={{ display: 'inline-flex', gap: 6 }}>
+                                    {b.status === 'open' && (
+                                      <button onClick={() => updateBatchStatus(b.id, 'in_progress')} style={{ padding: '4px 10px', borderRadius: 6, border: '1px solid var(--border-subtle)', background: 'transparent', color: 'var(--text)', fontSize: '0.75rem', fontWeight: 700, cursor: 'pointer' }}>
+                                        Start
+                                      </button>
+                                    )}
+                                    {b.status !== 'closed' && (
+                                      <button onClick={() => updateBatchStatus(b.id, 'closed')} style={{ padding: '4px 10px', borderRadius: 6, border: '1px solid rgba(34,197,94,0.4)', background: 'rgba(34,197,94,0.1)', color: '#16a34a', fontSize: '0.75rem', fontWeight: 700, cursor: 'pointer' }}>
+                                        Close Batch
+                                      </button>
+                                    )}
+                                  </div>
+                                </td>
+                              )}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        );
+      })()}
 
       {/* ══════════════════════════════════════════════════════════════════════
           MODAL: Item Detail

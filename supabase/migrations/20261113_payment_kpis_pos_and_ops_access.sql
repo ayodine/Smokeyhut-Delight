@@ -32,3 +32,4 @@ END;
 $$;
 
 GRANT EXECUTE ON FUNCTION public.get_payment_kpis(int) TO anon, authenticated;
+

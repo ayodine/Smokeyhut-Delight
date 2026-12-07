@@ -38,7 +38,10 @@ function formatLabel(minutes) {
 }
 
 export function getCutoffState(product, now = new Date()) {
-  const cutoffMin = parseCutoffMinutes(product?.same_day_cutoff);
+  const catId = String(product?.category_id || product?.category || '').toLowerCase();
+  const isFoods = catId === 'foods' || catId === 'rice' || catId === 'buka-rice';
+  const effectiveCutoff = product?.same_day_cutoff || (isFoods ? '15:00' : null);
+  const cutoffMin = parseCutoffMinutes(effectiveCutoff);
   if (cutoffMin == null) {
     return { hasCutoff: false, cutoffLabel: '', isPastCutoff: false };
   }
@@ -49,6 +52,35 @@ export function getCutoffState(product, now = new Date()) {
   };
 }
 
+const OPENING_MINUTES = 8 * 60; // 08:00 AM Lagos
+
+export function isBeforeOpeningLagos(now = new Date()) {
+  return lagosMinutesNow(now) < OPENING_MINUTES;
+}
+
+export function isItemCutoffClosedForOrdering(product, now = new Date()) {
+  const state = getCutoffState(product, now);
+  if (!state.hasCutoff) return false;
+  return state.isPastCutoff || isBeforeOpeningLagos(now);
+}
+
 export function anyItemPastCutoff(items, now = new Date()) {
   return (items || []).some(it => getCutoffState(it, now).isPastCutoff);
+}
+
+export function anyItemClosedForOrdering(items, now = new Date()) {
+  return (items || []).some(it => isItemCutoffClosedForOrdering(it, now));
+}
+
+export function anyItemHasCutoff(items, now = new Date()) {
+  return (items || []).some(it => getCutoffState(it, now).hasCutoff);
+}
+
+export function isPastCutoffForProduct(product, now = new Date()) {
+  return getCutoffState(product, now).isPastCutoff;
+}
+
+export function formatCutoffTime(cutoff) {
+  const m = parseCutoffMinutes(cutoff);
+  return m == null ? String(cutoff || '') : formatLabel(m);
 }

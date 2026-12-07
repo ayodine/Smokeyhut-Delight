@@ -1,0 +1,310 @@
+/* ═══════════════════════════════════════════════════════════════════════════
+   SMOKEYHUT DELIGHT — DESKTOP WEBSITE ARCHITECTURE (>= 1024px)
+   Strictly uses Smokeyhut Red Design System (P22 Mackinac Pro + Inter + #C31C1A)
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+.desktop-shell {
+  min-height: 100vh;
+  background: #ffffff;
+  color: #1c1917;
+  font-family: var(--font-body);
+  overflow-x: clip;
+}
+
+@layer base {
+  .desktop-shell button,
+  .desktop-shell input,
+  .desktop-shell select,
+  .desktop-shell textarea {
+    font-family: inherit;
+  }
+}
+
+.smh-hero-anim {
+  will-change: transform, opacity;
+  backface-visibility: hidden;
+  transform: translate3d(0, 0, 0);
+}
+
+/* ── INTERACTIVE MICRO-INTERACTIONS ACROSS LANDING PAGE ── */
+.smh-btn-micro {
+  transition:
+    transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 180ms ease,
+    color 180ms ease,
+    border-color 180ms ease,
+    box-shadow 200ms ease;
+}
+
+.smh-arrow-right,
+.smh-arrow-left,
+.smh-arrow-down {
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.smh-card-lift {
+  transition:
+    transform 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 260ms ease,
+    border-color 220ms ease;
+}
+
+.smh-hero-pill {
+  cursor: pointer;
+  transition:
+    transform 260ms cubic-bezier(0.34, 1.56, 0.64, 1),
+    box-shadow 220ms ease;
+  will-change: transform;
+}
+
+.smh-hero-pill img {
+  transition: transform 240ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.smh-hero-pill-tooltip {
+  opacity: 0;
+  transform: translate(-50%, 6px) scale(0.92);
+  transition:
+    opacity 180ms ease,
+    transform 240ms cubic-bezier(0.34, 1.56, 0.64, 1);
+  will-change: opacity, transform;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .smh-btn-micro:hover {
+    transform: translateY(-2px);
+  }
+  .smh-btn-micro:hover .smh-arrow-right,
+  .group:hover .smh-arrow-right {
+    transform: translateX(4px);
+  }
+  .smh-btn-micro:hover .smh-arrow-left,
+  .group:hover .smh-arrow-left {
+    transform: translateX(-4px);
+  }
+  .smh-btn-micro:hover .smh-arrow-down,
+  .group:hover .smh-arrow-down {
+    transform: translateY(4px);
+  }
+  .smh-card-lift:hover {
+    transform: translateY(-4px);
+    box-shadow: 0 14px 32px rgba(195, 28, 26, 0.12);
+  }
+  .smh-hero-pill:hover {
+    transform: translateY(-4px) scale(1.12) rotate(var(--pill-tilt, -5deg));
+    box-shadow: 0 10px 22px rgba(195, 28, 26, 0.22);
+  }
+  .smh-hero-pill:hover img {
+    transform: scale(1.08);
+  }
+  .smh-hero-pill-wrap:hover .smh-hero-pill-tooltip {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+.smh-btn-micro:active {
+  transform: translateY(0) scale(0.96);
+}
+
+.smh-btn-micro:active .smh-arrow-right {
+  transform: translateX(6px);
+}
+
+.smh-btn-micro:active .smh-arrow-left {
+  transform: translateX(-6px);
+}
+
+.smh-hero-pill:active {
+  transform: scale(0.92) rotate(0deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .smh-btn-micro,
+  .smh-arrow-right,
+  .smh-arrow-left,
+  .smh-arrow-down,
+  .smh-card-lift,
+  .smh-hero-pill,
+  .smh-hero-pill img {
+    transition: none !important;
+    transform: none !important;
+  }
+  .smh-hero-pill-tooltip {
+    transition: none !important;
+    transform: translateX(-50%) !important;
+  }
+}
+
+/* ── INFINITE FEATURE MARQUEE (SECTION 5) ── */
+@keyframes smhDesktopMarquee {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+.smh-desktop-marquee-track {
+  display: flex;
+  width: max-content;
+  animation: smhDesktopMarquee 32s linear infinite;
+  will-change: transform;
+}
+
+.smh-desktop-marquee:hover .smh-desktop-marquee-track {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .smh-desktop-marquee-track {
+    animation: none;
+  }
+}
+
+/* ── GET STARTED IN 3 INTERACTIVE STEPPER CARD ── */
+.smh-step-card {
+  --x: 50%;
+  --y: 50%;
+}
+
+.smh-step-card::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.3s ease;
+  background: radial-gradient(
+    540px circle at var(--x) var(--y),
+    rgba(195, 28, 26, 0.14),
+    rgba(248, 180, 179, 0.08) 42%,
+    transparent 72%
+  );
+  z-index: 1;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .smh-step-card:hover::before {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .smh-step-card::before {
+    display: none;
+  }
+}
+
+/* ── DESKTOP ELEVATED FLOW STAGE (/checkout, /cart, /orders, /account) ── */
+.desktop-flow-stage {
+  position: relative;
+}
+
+.desktop-flow-stage .smh-sticky-header {
+  position: static;
+  margin: 0;
+  padding: 20px 24px 12px;
+  background: #ffffff;
+  border-bottom: 1px solid #f5f5f4;
+}
+
+.desktop-flow-stage .smh-sticky-header-inner {
+  max-width: 100%;
+}
+
+.desktop-flow-stage .fig67-checkout-page,
+.desktop-flow-stage .fig57-cart-page,
+.desktop-flow-stage > div {
+  margin-left: 0 !important;
+  margin-right: 0 !important;
+  min-height: auto !important;
+  padding-left: 24px !important;
+  padding-right: 24px !important;
+  padding-top: 12px !important;
+  padding-bottom: 24px !important;
+}
+
+/* Keep fixed bottom checkout/cart action bars neatly docked inside the 640px desktop card */
+.desktop-flow-stage > div > div.fixed.bottom-0 {
+  position: sticky !important;
+  left: auto !important;
+  right: auto !important;
+  bottom: 0 !important;
+  width: auto !important;
+  max-width: none !important;
+  margin: 16px -24px -24px !important;
+  padding: 14px 24px 20px !important;
+  border-top: 1px solid #e7e5e4;
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(8px);
+  z-index: 30;
+}
+
+.desktop-flow-stage h1,
+.desktop-flow-stage h2 {
+  font-family: var(--font-heading);
+}
+
+/* ── DESKTOP EDITORIAL PAGES (/about, /faq, /contact, /store-rules, /privacy, /refund) ── */
+.desktop-editorial-page {
+  padding-top: 0;
+  padding-bottom: 0;
+  background: #fafaf8;
+  min-height: 70vh;
+}
+
+.desktop-editorial-page .smh-page-hero,
+.desktop-editorial-page .stf {
+  padding-top: 128px;
+}
+
+.desktop-editorial-page .about-hero {
+  background: linear-gradient(180deg, #fff0ee 0%, #fafaf8 100%);
+  padding: 128px 24px 48px;
+  border-bottom: 1px solid #e7e5e4;
+}
+
+.desktop-editorial-page .section-tag {
+  background: #fff0ee;
+  border: 1px solid #f8b4b3;
+  color: #c31c1a;
+  font-family: var(--font-body);
+}
+
+.desktop-editorial-page .section-title {
+  font-family: var(--font-heading);
+  letter-spacing: -0.03em;
+  color: #141210;
+}
+
+.desktop-editorial-page .section-title span {
+  color: #c31c1a;
+}
+
+/* ── DESKTOP MODAL CENTERING FOR SHEETS (WITHOUT TOUCHING BOTTOM-ANCHORED CHECKOUT MODALS) ── */
+@media (min-width: 1024px) {
+  dialog.fig67-detail-sheet {
+    margin: auto !important;
+    inset: 0 !important;
+    max-width: 520px !important;
+    max-height: 86dvh !important;
+    border-radius: 24px !important;
+    box-shadow: 0 24px 64px rgba(20, 18, 16, 0.24) !important;
+  }
+
+  .desktop-shell .cart-sidebar {
+    z-index: 420;
+    width: 420px;
+    border-top-left-radius: 24px;
+    border-bottom-left-radius: 24px;
+    border-left: 1px solid #e7e5e4;
+    box-shadow: -12px 0 40px rgba(20, 18, 16, 0.14);
+  }
+
+  .desktop-shell .cart-overlay {
+    z-index: 410;
+  }
+}

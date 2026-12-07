@@ -27,3 +27,4 @@ AS $$
 $$;
 
 GRANT EXECUTE ON FUNCTION public.get_website_orders_kpis(timestamptz, timestamptz) TO anon, authenticated;
+

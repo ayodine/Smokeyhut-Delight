@@ -51,18 +51,26 @@ export default function DeliveryZones() {
   };
 
   const saveLocation = async () => {
-    if (!form.name.trim()) { showToast('Required', 'Location name is required', 'error'); return; }
+    const cleanName = form.name.trim();
+    if (!cleanName) { showToast('Required', 'Location name is required', 'error'); return; }
+    const duplicate = areas.find(
+      a => String(a.name || '').trim().toLowerCase() === cleanName.toLowerCase() && String(a.id) !== String(editingId)
+    );
+    if (duplicate) {
+      showToast('Duplicate Location', `"${duplicate.name}" already exists (₦${Number(duplicate.price || 0).toLocaleString()}).`, 'error');
+      return;
+    }
     const aliases = form.aliases.split(',').map(a => a.trim()).filter(Boolean);
     try {
       if (editingId === 'new') {
         const zoneId = await findOrCreateZone(form.price);
         const { error } = await supabase.from('delivery_areas').insert([{
-          name: form.name.trim(), aliases, zone_id: zoneId,
+          name: cleanName, aliases, zone_id: zoneId,
         }]);
         if (error) throw error;
       } else {
         const existing = areas.find(a => a.id === editingId);
-        const payload = { name: form.name.trim(), aliases };
+        const payload = { name: cleanName, aliases };
         if (Number(form.price) !== existing?.price) {
           payload.zone_id = await findOrCreateZone(form.price);
         }

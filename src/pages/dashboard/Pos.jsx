@@ -635,6 +635,7 @@ export default function Pos() {
     const itemsSummary = cart.map(i => `${i.qty}x ${i.product.name}`).join(' + ');
     const itemsDetailNote = cart.map(i => `${i.qty}x ${i.product.name} (${fmt(i.product.price * i.qty)})`).join(', ');
 
+    const nowIso = new Date().toISOString();
     const orderPayload = {
       customer_name: finalCustomerName,
       customer_phone: selectedCustomer?.phone || 'N/A',
@@ -647,12 +648,16 @@ export default function Pos() {
       coupon_code: appliedPromo ? appliedPromo.code : null,
       coupon_discount: discountAmount,
       status: 'delivered', // Immediate retail fulfillment
+      packaging_status: 'packaged',
+      delivery_status: 'Delivered',
+      packaged_at: nowIso,
+      delivered_at: nowIso,
       store_id: selectedStore !== 'all' ? selectedStore : null,
       channel: 'storefront', // satisfies orders_channel_check
       traffic_source: 'Walk-in POS', // sets channel to 'Walk-in POS' across operations dashboard
       notes: `[via Walk-in POS] Cashier: ${cashierName} | Items: ${itemsDetailNote} | Payment: ${paymentMethod.toUpperCase()}${selectedCustomer?.note && sanitizeCustomerNote(selectedCustomer.note) ? ` | Note: ${sanitizeCustomerNote(selectedCustomer.note)}` : ''}`,
-      paid_at: new Date().toISOString(),
-      created_at: new Date().toISOString()
+      paid_at: nowIso,
+      created_at: nowIso
     };
 
     try {

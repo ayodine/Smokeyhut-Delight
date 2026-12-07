@@ -61,7 +61,42 @@ serve(async (req) => {
     return new Response(JSON.stringify({ ok: true, skipped: 'order_not_found' }), { status: 200 });
   }
 
-  const decision = decidePromotion(order, Number(event.data?.amount ?? -1));
+  const amountKobo = Math.round(Number(event.data?.amount ?? -1));
+  const eventKey = String(event.data?.id ?? reference ?? `${order.id}:charge.success`);
+
+  // Primary path (Redesign V2): atomic webhook deduplication + row lock via SQL RPC
+  const { data: rpcRes, error: rpcError } = await db.rpc('confirm_payment_webhook', {
+    p_order_id: order.id,
+    p_reference: String(reference ?? ''),
+    p_amount_kobo: amountKobo,
+    p_channel: event.data?.channel ?? null,
+    p_event_key: eventKey,
+    p_raw_event: event,
+  });
+
+  if (!rpcError && rpcRes && typeof rpcRes === 'object') {
+    if (rpcRes.error === 'amount_mismatch') {
+      console.error(`paystack-webhook: AMOUNT MISMATCH order=${order.id} expected=${rpcRes.expected_kobo} got=${rpcRes.received_kobo}`);
+      await db.from('orders')
+        .update({ notes: `[PAYMENT AMOUNT MISMATCH ref=${reference}]` })
+        .eq('id', order.id).eq('status', 'pending_payment');
+      return new Response(JSON.stringify({ ok: true, flagged: 'amount_mismatch' }), { status: 200 });
+    }
+    if (rpcRes.already_processed) {
+      return new Response(JSON.stringify({ ok: true, skipped: 'already_processed' }), { status: 200 });
+    }
+    if (rpcRes.success) {
+      const wasUnpaid = order.status === 'pending_payment' || !order.paid_at;
+      if (wasUnpaid) await sendOrderConfirmedEmail(order);
+      console.log(`paystack-webhook: rpc-promoted ${order.id} (ref ${reference}, event ${eventKey})`);
+      return new Response(JSON.stringify({ ok: true, promoted: order.id }), { status: 200 });
+    }
+  } else if (rpcError) {
+    console.warn(`paystack-webhook: RPC fallback triggered for ${order.id}:`, rpcError.message);
+  }
+
+  // Fallback path (pre-migration environments)
+  const decision = decidePromotion(order, amountKobo);
   if (decision === 'amount_mismatch') {
     console.error(`paystack-webhook: AMOUNT MISMATCH order=${order.id} expected=${Math.round(order.total * 100)} got=${event.data?.amount}`);
     await db.from('orders')

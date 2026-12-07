@@ -4,6 +4,8 @@ import {
   validateAdminPreorderConfig,
   analyzeCartPreorders,
   validatePreorderDeliveryDate,
+  getLagosDateString,
+  getLagosTomorrowDateString,
   getActiveHomepagePromotions,
   deriveAdminPreorderInfo,
   matchesAdminPreorderFilter,
@@ -117,7 +119,7 @@ describe('Part A — Product Pre-Order Configuration & Storefront Window Logic',
     expect(analysis.isMixedCart).toBe(true);
     expect(analysis.latestReleaseDate).toBe('2026-11-25');
     expect(analysis.minDeliveryDate).toBe('2026-11-25');
-    expect(analysis.mixedCartNotice.toLowerCase()).toContain('combined');
+    expect(analysis.mixedCartNotice.toLowerCase()).toContain('delivered together');
   });
 
   it('prevents selecting a delivery date earlier than the release date', () => {
@@ -170,6 +172,21 @@ describe('Part A — Product Pre-Order Configuration & Storefront Window Logic',
       now: new Date('2026-11-25T09:00:00Z'),
     });
     expect(onReleaseCustomer.valid).toBe(true);
+
+    // Once release date has arrived, checkout no longer forces selecting a future date
+    const releasedCheckout = validatePreorderDeliveryDate({
+      selectedDate: '',
+      releaseDate: '2026-12-01',
+      schedulingMode: 'schedule_at_checkout',
+      isPostOrderCustomerScheduling: false,
+      now: new Date('2026-12-02T06:00:00Z'),
+    });
+    expect(releasedCheckout.valid).toBe(true);
+
+    // Lagos timezone tomorrow helper ignores device offset when computing next Lagos day
+    const lateUtcTime = new Date('2026-12-01T23:30:00Z'); // 00:30 AM Dec 2 in Lagos
+    expect(getLagosDateString(lateUtcTime)).toBe('2026-12-02');
+    expect(getLagosTomorrowDateString(lateUtcTime)).toBe('2026-12-03');
   });
 });
 

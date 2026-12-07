@@ -7,13 +7,18 @@ const ALLOWED_ORIGINS = [
   'https://smokeyhutdelight.com',
   'https://www.smokeyhutdelight.com',
   'https://smokeyhut-delight.web.app',
+  'https://smokeyhut-redesign.pages.dev',
+  'https://redesign.smokeyhutdelight.com',
 ];
-const DEFAULT_ORIGIN = 'https://smokeyhutdelight.com';
+const DEFAULT_ORIGIN = 'https://www.smokeyhutdelight.com';
 const LOCALHOST_RE = /^http:\/\/localhost:\d+$/;
+const PAGES_PREVIEW_RE = /^https:\/\/[a-z0-9-]+\.smokeyhut-redesign\.pages\.dev$/;
 
 export function resolveCallbackOrigin(origin?: string | null): string {
   if (!origin) return DEFAULT_ORIGIN;
-  if (ALLOWED_ORIGINS.includes(origin) || LOCALHOST_RE.test(origin)) return origin;
+  if (ALLOWED_ORIGINS.includes(origin) || LOCALHOST_RE.test(origin) || PAGES_PREVIEW_RE.test(origin)) {
+    return origin;
+  }
   return DEFAULT_ORIGIN;
 }
 

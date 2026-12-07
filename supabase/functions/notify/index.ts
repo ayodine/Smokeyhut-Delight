@@ -1,12 +1,25 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import webpush from "npm:web-push@3.6.7";
+import { buildOrderPushPayload, normalizePhoneForPush } from "../_shared/webpush.ts";
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-hook-secret',
 };
 
-const RESEND_API_KEY = Deno.env.get('RESEND_API_KEY') ?? '';
-const FROM_EMAIL     = Deno.env.get('FROM_EMAIL') ?? 'Smokeyhut Delight <orders@smokeyhutdelight.com>';
+const RESEND_API_KEY     = Deno.env.get('RESEND_API_KEY') ?? '';
+const FROM_EMAIL         = Deno.env.get('FROM_EMAIL') ?? 'Smokeyhut Delight <orders@smokeyhutdelight.com>';
+const SUPABASE_URL       = Deno.env.get('SUPABASE_URL') ?? '';
+const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
+const VAPID_PUBLIC_KEY   = Deno.env.get('VAPID_PUBLIC_KEY') ?? '';
+const VAPID_PRIVATE_KEY  = Deno.env.get('VAPID_PRIVATE_KEY') ?? '';
+const VAPID_SUBJECT      = Deno.env.get('VAPID_SUBJECT') ?? 'mailto:Smokeyhut04@gmail.com';
+const NOTIFY_HOOK_SECRET = Deno.env.get('NOTIFY_HOOK_SECRET') ?? '';
+
+if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
+  webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
+}
 
 // Statuses where customer is notified
 const DELIVERY_STATUSES = new Set(['shipped']);
@@ -94,6 +107,111 @@ serve(async (req) => {
 
   try {
     const payload = await req.json();
+
+    // ── 0. Real-Time Customer Web Push (Order Lifecycle Trigger) ──
+    if (payload.type === 'order_status_push' && payload.table === 'orders' && payload.record) {
+      if (NOTIFY_HOOK_SECRET) {
+        const providedSecret = req.headers.get('x-hook-secret') ?? '';
+        if (providedSecret !== NOTIFY_HOOK_SECRET) {
+          return new Response(JSON.stringify({ error: 'Unauthorized' }), {
+            status: 401,
+            headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+          });
+        }
+      }
+
+      if (!VAPID_PUBLIC_KEY || !VAPID_PRIVATE_KEY || !SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+        return new Response(JSON.stringify({ ok: false, skipped: 'push_not_configured' }), {
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
+      const pushPayload = buildOrderPushPayload(payload.record, payload.old_record ?? {});
+      if (!pushPayload) {
+        return new Response(JSON.stringify({ ok: true, skipped: 'no_customer_facing_change' }), {
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
+      const admin = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
+      const orFilters: string[] = [];
+
+      if (payload.record.user_id) {
+        orFilters.push(`user_id.eq.${payload.record.user_id}`);
+      }
+      const { normalized } = normalizePhoneForPush(payload.record.customer_phone);
+      if (normalized) {
+        orFilters.push(`customer_phone.eq.${normalized}`);
+      }
+      const cleanEmail = String(payload.record.customer_email ?? '').trim().toLowerCase();
+      if (cleanEmail) {
+        orFilters.push(`customer_email.ilike.${cleanEmail}`);
+      }
+
+      if (orFilters.length === 0) {
+        return new Response(JSON.stringify({ ok: true, sent: 0 }), {
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
+      const { data: subs, error: subErr } = await admin
+        .from('push_subscriptions')
+        .select('id, endpoint, p256dh, auth')
+        .eq('is_active', true)
+        .or(orFilters.join(','));
+
+      if (subErr || !subs?.length) {
+        return new Response(JSON.stringify({ ok: true, sent: 0, error: subErr?.message ?? null }), {
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
+      let sent = 0;
+      let deactivated = 0;
+      const bodyStr = JSON.stringify(pushPayload);
+
+      await Promise.all(
+        subs.map(async (sub) => {
+          try {
+            await webpush.sendNotification(
+              {
+                endpoint: sub.endpoint,
+                keys: { p256dh: sub.p256dh, auth: sub.auth },
+              },
+              bodyStr
+            );
+            sent += 1;
+            await admin
+              .from('push_subscriptions')
+              .update({ last_used_at: new Date().toISOString(), last_error: null })
+              .eq('id', sub.id);
+          } catch (err) {
+            const statusCode = Number(err?.statusCode ?? err?.status ?? 0);
+            const message = err instanceof Error ? err.message : String(err);
+            if (statusCode === 404 || statusCode === 410) {
+              deactivated += 1;
+              await admin
+                .from('push_subscriptions')
+                .update({
+                  is_active: false,
+                  last_error: `Expired (${statusCode}): ${message}`,
+                  updated_at: new Date().toISOString(),
+                })
+                .eq('id', sub.id);
+            } else {
+              await admin
+                .from('push_subscriptions')
+                .update({ last_error: message, updated_at: new Date().toISOString() })
+                .eq('id', sub.id);
+            }
+          }
+        })
+      );
+
+      return new Response(JSON.stringify({ ok: true, sent, deactivated }), {
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
 
     // ── 1. Database Webhook — order status changed ─────────────────
     if (payload.table === 'orders' && payload.type === 'UPDATE') {

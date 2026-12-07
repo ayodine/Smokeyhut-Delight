@@ -15,7 +15,7 @@ const HOOK_SECRET     = (Deno.env.get('RECONCILE_HOOK_SECRET') ?? '').trim();
 const GRACE_MINUTES = 30;   // leave fresh checkouts alone
 const EXPIRE_HOURS  = 2;    // unpaid past this → cancelled
 const LOOKBACK_HOURS = 48;  // don't chase ancient rows forever
-const BATCH = 50;
+const BATCH = 20;
 
 const safeEqual = (a: string, b: string): boolean => {
   if (a.length !== b.length) return false;

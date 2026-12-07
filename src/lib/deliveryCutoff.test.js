@@ -39,6 +39,21 @@ describe('getCutoffState', () => {
   it('ignores malformed cutoff values', () => {
     expect(getCutoffState({ same_day_cutoff: 'nonsense' }, afterNoon).hasCutoff).toBe(false);
   });
+
+  it('defaults foods category products to 3:00 PM (15:00 Lagos) daily cutoff', () => {
+    const before3pm = new Date('2026-06-28T13:59:00Z'); // 14:59 Lagos
+    const at3pm     = new Date('2026-06-28T14:00:00Z'); // 15:00 Lagos
+    const after3pm  = new Date('2026-06-28T14:30:00Z'); // 15:30 Lagos
+
+    expect(getCutoffState({ category_id: 'foods' }, before3pm)).toEqual({
+      hasCutoff: true,
+      cutoffLabel: '3:00 PM',
+      isPastCutoff: false,
+    });
+    expect(getCutoffState({ category_id: 'foods' }, at3pm).isPastCutoff).toBe(true);
+    expect(getCutoffState({ category_id: 'foods' }, after3pm).isPastCutoff).toBe(true);
+    expect(getCutoffState({ category_id: 'foods', same_day_cutoff: '14:00:00' }, before3pm).cutoffLabel).toBe('2:00 PM');
+  });
 });
 
 describe('anyItemPastCutoff', () => {

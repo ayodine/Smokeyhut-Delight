@@ -1,0 +1,309 @@
+/* ═══════════════════════════════════════════════════════════════════════════
+   SMOKEYHUT DELIGHT — GSAP HORIZONTAL ACCORDION GALLERY (FIGMA 280:12380)
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+.grill-accordion {
+  --ag-gap: 12px;
+  --ag-height: 520px;
+
+  display: flex;
+  flex-direction: row;
+  gap: var(--ag-gap);
+  width: 100%;
+  max-width: 100%;
+  height: var(--ag-height);
+  perspective: 1400px;
+  perspective-origin: 50% 50%;
+}
+
+.gag-panel {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border-radius: 12px;
+  cursor: pointer;
+  outline: none;
+  transform-style: preserve-3d;
+  transform-origin: center center;
+  background: #FAFAF8;
+  border: 3px solid #141210;
+  will-change: flex-grow, transform, border-radius;
+  transition:
+    background-color 0.3s ease,
+    border-color 0.3s ease,
+    box-shadow 0.3s ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.gag-panel--active {
+  background: #FFF0EE;
+  border: 3px solid #141210;
+  box-shadow:
+    0 2px 6px rgba(20, 27, 52, 0.05),
+    0 8px 24px rgba(20, 27, 52, 0.10);
+}
+
+.gag-panel:not(.gag-panel--active):hover {
+  border-color: #141210;
+  background: #F5F5F4;
+}
+
+.gag-panel:focus-visible {
+  box-shadow:
+    0 0 0 3px rgba(20, 18, 16, 0.25),
+    0 8px 24px rgba(20, 27, 52, 0.10);
+}
+
+/* ── ACTIVE CARD CONTENT OVERLAY ── */
+.gag-active-content {
+  position: absolute;
+  inset: 0;
+  padding: 36px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-width: 420px;
+  z-index: 2;
+  pointer-events: none;
+  will-change: opacity, transform;
+}
+
+.gag-panel--active .gag-active-content {
+  pointer-events: auto;
+}
+
+.gag-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.gag-active-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: #FFFFFF;
+  border: 3px solid #141210;
+  color: #C31C1A;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.gag-price-badge {
+  padding: 4px 12px;
+  border-radius: 8px;
+  background: #C31C1A;
+  color: #FFFFFF;
+  font-family: var(--font-body);
+  font-weight: 700;
+  font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.gag-eyebrow {
+  display: block;
+  margin-top: 16px;
+  font-family: var(--font-body);
+  font-weight: 700;
+  font-size: 11.5px;
+  line-height: 17.25px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #C31C1A;
+}
+
+.gag-title {
+  font-family: var(--font-heading);
+  font-weight: 700;
+  font-size: clamp(32px, 3.25vw, 49px);
+  line-height: 1.02;
+  letter-spacing: -0.0153em;
+  color: #292524;
+  margin: 4px 0 0;
+}
+
+.gag-desc {
+  font-family: var(--font-body);
+  font-weight: 400;
+  font-size: 14.5px;
+  line-height: 22.48px;
+  color: #57534E;
+  max-width: 400px;
+  margin: 6px 0 0;
+}
+
+.gag-footer {
+  padding-top: 8px;
+}
+
+.gag-browse-btn {
+  height: 44px;
+  padding: 0 20px;
+  border-radius: 12px;
+  background: #C31C1A;
+  color: #FFFFFF;
+  font-family: var(--font-body);
+  font-weight: 600;
+  font-size: 14px;
+  line-height: 21px;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  width: fit-content;
+  position: relative;
+  z-index: 3;
+  transition: background-color 0.2s ease;
+}
+
+.gag-browse-btn:hover {
+  background: #a81716;
+}
+
+/* ── BOTTOM-RIGHT OVERFLOWING PRODUCT CUTOUT ── */
+.gag-media {
+  position: absolute;
+  right: var(--ag-img-right, -12%);
+  bottom: var(--ag-img-bottom, -4%);
+  width: var(--ag-img-w, 78%);
+  height: var(--ag-img-h, 72%);
+  z-index: 1;
+  pointer-events: none;
+  transform-origin: bottom right;
+  will-change: transform, opacity;
+}
+
+.gag-media img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  object-position: bottom right;
+  display: block;
+  user-select: none;
+  -webkit-user-drag: none;
+  filter: drop-shadow(0 28px 46px rgba(20, 27, 52, 0.16));
+}
+
+/* ── COLLAPSED VERTICAL SPINE (FIGMA 280:12323) ── */
+.gag-spine {
+  position: absolute;
+  inset: 0;
+  padding: 10px 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  pointer-events: none;
+  z-index: 2;
+  will-change: opacity, transform;
+}
+
+.gag-spine-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 8px;
+  background: #FFFFFF;
+  border: 3px solid #141210;
+  color: #C31C1A;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.gag-spine-label {
+  font-family: var(--font-heading);
+  font-weight: 700;
+  font-size: clamp(24px, 2.2vw, 32px);
+  line-height: 34.5px;
+  letter-spacing: -0.0234em;
+  color: #292524;
+  white-space: nowrap;
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+}
+
+.gag-spine-index {
+  font-family: var(--font-body);
+  font-weight: 600;
+  font-size: 11px;
+  line-height: 16.5px;
+  color: #A8A29E;
+}
+
+/* ── RESPONSIVE TABLET & MOBILE STACKED ACCORDION ── */
+@media (max-width: 1023px) {
+  .grill-accordion {
+    flex-direction: column;
+    height: auto !important;
+    perspective: none;
+    gap: 10px;
+  }
+
+  .gag-panel {
+    flex: 0 0 auto !important;
+    min-height: 64px;
+    transform: none !important;
+  }
+
+  .gag-panel--active {
+    min-height: 340px;
+  }
+
+  .gag-active-content {
+    position: relative;
+    min-width: 0;
+    min-height: 340px;
+    padding: 22px;
+  }
+
+  .gag-panel:not(.gag-panel--active) .gag-active-content {
+    position: absolute;
+    inset: 0;
+    min-height: 0;
+  }
+
+  .gag-title {
+    font-size: 32px;
+  }
+
+  .gag-desc {
+    max-width: 65%;
+  }
+
+  .gag-media {
+    width: 58%;
+    height: 58%;
+    right: -6%;
+    bottom: -4%;
+  }
+
+  .gag-spine {
+    flex-direction: row;
+    padding: 12px 16px;
+    gap: 12px;
+  }
+
+  .gag-spine-label {
+    writing-mode: horizontal-tb;
+    transform: none;
+    font-size: 20px;
+    line-height: 26px;
+    margin-right: auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gag-panel,
+  .gag-media,
+  .gag-active-content,
+  .gag-spine {
+    will-change: auto;
+  }
+}

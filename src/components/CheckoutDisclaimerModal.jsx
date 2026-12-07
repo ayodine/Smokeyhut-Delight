@@ -1,244 +1,87 @@
 import React from 'react';
-import { X, Clock, Truck, ShieldCheck, PhoneCall, AlertTriangle, CheckCircle2 } from 'lucide-react';
+import { Clock, PhoneCall, ShieldCheck, Truck, X } from 'lucide-react';
+
+const POLICIES = [
+  {
+    icon: Clock,
+    title: 'Delivery hours',
+    body: 'Open Monday to Saturday, 8am to 6pm (Sunday 10am to 5pm). Dispatch takes 3 to 4 hours.',
+  },
+  {
+    icon: PhoneCall,
+    title: 'Rider wait time',
+    body: 'Keep your phone reachable. Riders wait up to 10 minutes on arrival.',
+  },
+  {
+    icon: Truck,
+    title: 'Freshly made',
+    body: 'All meals are prepared fresh to standard recipes. Check your address carefully.',
+  },
+  {
+    icon: ShieldCheck,
+    title: 'Check on arrival',
+    body: 'Inspect your package at handoff and report issues within 4 hours.',
+  },
+];
 
 export default function CheckoutDisclaimerModal({ isOpen, onAgree, onClose }) {
   if (!isOpen) return null;
 
   return (
-    <>
-      {/* Backdrop */}
-      <div
-        onClick={onClose || onAgree}
-        style={{
-          position: 'fixed',
-          inset: 0,
-          background: 'rgba(0,0,0,0.7)',
-          backdropFilter: 'blur(5px)',
-          zIndex: 99999,
-          animation: 'fadeIn 0.2s ease-out',
-        }}
-      />
-
-      {/* Modal Dialog */}
+    <div
+      className="fixed inset-0 z-[360] bg-black/50 flex items-end justify-center"
+      onClick={onClose || onAgree}
+    >
       <div
         role="dialog"
         aria-modal="true"
         aria-labelledby="disclaimer-modal-title"
-        style={{
-          position: 'fixed',
-          top: '50%',
-          left: '50%',
-          transform: 'translate(-50%, -50%)',
-          width: '92%',
-          maxWidth: 480,
-          maxHeight: '90vh',
-          overflowY: 'auto',
-          background: '#fff',
-          borderRadius: 22,
-          padding: '28px 22px 24px',
-          boxShadow: '0 25px 65px rgba(0,0,0,0.3)',
-          zIndex: 100000,
-          fontFamily: "'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif",
-          color: '#111',
-          animation: 'slideUp 0.25s ease-out',
-        }}
+        className="smh-tab-panel w-full max-w-[440px] bg-white rounded-t-[24px] px-[20px] pt-[18px] pb-[max(24px,env(safe-area-inset-bottom))] shadow-[0_-12px_40px_rgba(0,0,0,0.18)] flex flex-col gap-[16px] font-[family-name:var(--font-body)]"
+        onClick={(e) => e.stopPropagation()}
       >
-        {/* Close icon button */}
-        {onClose && (
-          <button
-            onClick={onClose}
-            aria-label="Close"
-            style={{
-              position: 'absolute',
-              top: 18,
-              right: 18,
-              background: '#f5f5f7',
-              border: 'none',
-              borderRadius: '50%',
-              width: 32,
-              height: 32,
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              cursor: 'pointer',
-              color: '#666',
-              transition: 'background 0.15s',
-            }}
-          >
-            <X size={18} />
-          </button>
-        )}
-
-        {/* Header */}
-        <div style={{ textAlign: 'center', marginBottom: 20 }}>
-          <div
-            style={{
-              width: 52,
-              height: 52,
-              borderRadius: '50%',
-              background: '#fef2f2',
-              border: '1.5px solid #fecaca',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              margin: '0 auto 12px',
-            }}
-          >
-            <AlertTriangle size={26} color="#c0201f" />
-          </div>
-          <span
-            style={{
-              fontSize: '0.72rem',
-              fontWeight: 800,
-              color: '#c0201f',
-              textTransform: 'uppercase',
-              letterSpacing: '0.07em',
-              display: 'block',
-              marginBottom: 4,
-            }}
-          >
-            Important Ordering Notice
-          </span>
+        <div className="flex items-center justify-between">
           <h2
             id="disclaimer-modal-title"
-            style={{
-              margin: 0,
-              fontSize: '1.35rem',
-              fontWeight: 900,
-              color: '#111',
-              letterSpacing: '-0.01em',
-            }}
+            className="font-[family-name:var(--font-heading)] font-bold text-[20px] leading-[1.2] tracking-[-0.03em] text-[#1c1917] m-0"
           >
-            Before You Place Your Order
+            Before you order
           </h2>
-          <p style={{ margin: '6px 0 0', fontSize: '0.84rem', color: '#6b7280', lineHeight: 1.45 }}>
-            Please review our delivery guidelines and store policies:
-          </p>
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close ordering notice"
+              className="w-[30px] h-[30px] rounded-full bg-[#f5f5f4] border-0 inline-flex items-center justify-center cursor-pointer text-[#313131]"
+            >
+              <X size={16} strokeWidth={2} aria-hidden="true" />
+            </button>
+          )}
         </div>
 
-        {/* Policy list */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 22 }}>
-          {/* Policy 1 */}
-          <div
-            style={{
-              display: 'flex',
-              gap: 12,
-              alignItems: 'flex-start',
-              padding: '12px 14px',
-              borderRadius: 12,
-              background: '#f9fafb',
-              border: '1px solid #f3f4f6',
-            }}
-          >
-            <Clock size={18} color="#c0201f" style={{ flexShrink: 0, marginTop: 2 }} />
-            <div>
-              <div style={{ fontWeight: 800, fontSize: '0.85rem', color: '#111', marginBottom: 2 }}>
-                Delivery Schedule & Timing
-              </div>
-              <div style={{ fontSize: '0.79rem', color: '#4b5563', lineHeight: 1.45 }}>
-                Orders are processed Mon–Sat 8am–6pm (Sun 10am–5pm). Same-day batch dispatch begins from 11:00am and takes 3–4 hours depending on your area.
+        <div className="rounded-[12px] bg-[#fafaf9] border border-[#e7e5e4] divide-y divide-[#e7e5e4]">
+          {POLICIES.map(({ icon: Icon, title, body }) => (
+            <div key={title} className="px-[14px] py-[11px] flex items-start gap-[10px]">
+              <Icon size={16} color="#c31c1a" className="shrink-0 mt-[2px]" aria-hidden="true" />
+              <div className="min-w-0 flex flex-col gap-[1px]">
+                <span className="text-[13px] font-semibold leading-[1.3] text-[#1c1917]">
+                  {title}
+                </span>
+                <span className="text-[12px] leading-[1.4] text-[#57534e]">
+                  {body}
+                </span>
               </div>
             </div>
-          </div>
-
-          {/* Policy 2 */}
-          <div
-            style={{
-              display: 'flex',
-              gap: 12,
-              alignItems: 'flex-start',
-              padding: '12px 14px',
-              borderRadius: 12,
-              background: '#f9fafb',
-              border: '1px solid #f3f4f6',
-            }}
-          >
-            <PhoneCall size={18} color="#c0201f" style={{ flexShrink: 0, marginTop: 2 }} />
-            <div>
-              <div style={{ fontWeight: 800, fontSize: '0.85rem', color: '#111', marginBottom: 2 }}>
-                Active Phone & 10-Minute Waiting Policy
-              </div>
-              <div style={{ fontSize: '0.79rem', color: '#4b5563', lineHeight: 1.45 }}>
-                Our dispatch rider will wait a maximum of 10 minutes at your location. Please ensure your contact phone number is reachable.
-              </div>
-            </div>
-          </div>
-
-          {/* Policy 3 */}
-          <div
-            style={{
-              display: 'flex',
-              gap: 12,
-              alignItems: 'flex-start',
-              padding: '12px 14px',
-              borderRadius: 12,
-              background: '#f9fafb',
-              border: '1px solid #f3f4f6',
-            }}
-          >
-            <Truck size={18} color="#c0201f" style={{ flexShrink: 0, marginTop: 2 }} />
-            <div>
-              <div style={{ fontWeight: 800, fontSize: '0.85rem', color: '#111', marginBottom: 2 }}>
-                Accurate Address & No Customisation
-              </div>
-              <div style={{ fontSize: '0.79rem', color: '#4b5563', lineHeight: 1.45 }}>
-                Kindly verify your delivery address. To maintain our signature firewood taste and speed, all items are freshly prepared to standard recipes.
-              </div>
-            </div>
-          </div>
-
-          {/* Policy 4 */}
-          <div
-            style={{
-              display: 'flex',
-              gap: 12,
-              alignItems: 'flex-start',
-              padding: '12px 14px',
-              borderRadius: 12,
-              background: '#f9fafb',
-              border: '1px solid #f3f4f6',
-            }}
-          >
-            <ShieldCheck size={18} color="#c0201f" style={{ flexShrink: 0, marginTop: 2 }} />
-            <div>
-              <div style={{ fontWeight: 800, fontSize: '0.85rem', color: '#111', marginBottom: 2 }}>
-                Check Package Immediately
-              </div>
-              <div style={{ fontSize: '0.79rem', color: '#4b5563', lineHeight: 1.45 }}>
-                Please inspect your order upon delivery. Any feedback or complaints must be shared within 4 hours of receipt.
-              </div>
-            </div>
-          </div>
+          ))}
         </div>
 
-        {/* Confirm Button */}
         <button
           type="button"
           onClick={onAgree}
-          style={{
-            width: '100%',
-            padding: '16px',
-            borderRadius: 14,
-            background: '#c0201f',
-            color: '#fff',
-            border: 'none',
-            fontWeight: 900,
-            fontSize: '1rem',
-            cursor: 'pointer',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            gap: 8,
-            boxShadow: '0 6px 18px rgba(192,32,31,0.3)',
-            transition: 'background 0.15s, transform 0.1s',
-            letterSpacing: '-0.01em',
-          }}
-          onMouseEnter={e => { e.currentTarget.style.background = '#a81817'; }}
-          onMouseLeave={e => { e.currentTarget.style.background = '#c0201f'; }}
+          className="w-full h-[48px] rounded-[8px] bg-[#c31c1a] text-white border-0 font-[family-name:var(--font-body)] font-semibold text-[15px] tracking-[-0.03em] cursor-pointer"
         >
-          <CheckCircle2 size={20} /> I Understand
+          I understand
         </button>
       </div>
-    </>
+    </div>
   );
 }

@@ -14,45 +14,21 @@ export default function SameDayCutoffModal({ isOpen, product, onConfirm, onClose
   const isPast = cutoff.isPastCutoff;
 
   return (
-    <>
-      {/* Backdrop */}
-      <div
-        onClick={onClose}
-        style={{
-          position: 'fixed',
-          inset: 0,
-          background: 'rgba(0,0,0,0.65)',
-          backdropFilter: 'blur(4px)',
-          zIndex: 99999,
-          animation: 'fadeIn 0.2s ease-out',
-        }}
-      />
-
-      {/* Modal Card */}
+    <div
+      className="fixed inset-0 z-[360] bg-black/50 flex items-end justify-center"
+      onClick={onClose}
+    >
+      {/* Bottom Sheet Card */}
       <div
         role="dialog"
         aria-modal="true"
         aria-labelledby="cutoff-modal-title"
-        style={{
-          position: 'fixed',
-          top: '50%',
-          left: '50%',
-          transform: 'translate(-50%, -50%)',
-          width: '92%',
-          maxWidth: isPreorderMode ? 480 : 440,
-          maxHeight: '90vh',
-          overflowY: 'auto',
-          background: '#fff',
-          borderRadius: 20,
-          padding: '28px 24px',
-          boxShadow: '0 24px 60px rgba(0,0,0,0.25)',
-          zIndex: 100000,
-          fontFamily: "'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif",
-          animation: 'slideUp 0.25s ease-out',
-        }}
+        onClick={(e) => e.stopPropagation()}
+        className="relative w-full max-w-[440px] max-h-[90dvh] overflow-y-auto bg-white rounded-t-[24px] px-[20px] pt-[18px] pb-[max(24px,env(safe-area-inset-bottom))] shadow-[0_-12px_40px_rgba(0,0,0,0.18)] font-[family-name:var(--font-body)]"
       >
         {/* Close button */}
         <button
+          type="button"
           onClick={onClose}
           aria-label="Close"
           style={{
@@ -107,7 +83,7 @@ export default function SameDayCutoffModal({ isOpen, product, onConfirm, onClose
                 display: 'block',
               }}
             >
-              {isPreorderMode ? 'Pre-Order Product Details' : 'Same-Day Delivery Notice'}
+              {isPreorderMode ? 'Pre-Order Details' : 'Same-Day Delivery Notice'}
             </span>
             <h3
               id="cutoff-modal-title"
@@ -149,12 +125,12 @@ export default function SameDayCutoffModal({ isOpen, product, onConfirm, onClose
                 <Calendar size={18} color="#b45309" style={{ flexShrink: 0, marginTop: 2 }} />
                 <div style={{ fontSize: '0.84rem', lineHeight: 1.45, color: '#78350f' }}>
                   <div style={{ fontWeight: 800, marginBottom: 2 }}>
-                    Release Date: {preorder.formattedReleaseDate || preorder.releaseDate}
+                    Available from: {preorder.formattedReleaseDate || preorder.releaseDate || 'Available soon'}
                   </div>
                   <div>
                     {preorder.schedulingMode === 'schedule_at_checkout'
-                      ? `Pre-order now and choose your delivery date at checkout (from ${preorder.formattedReleaseDate} onwards).`
-                      : `Pre-order now to reserve yours. Delivery is available from ${preorder.formattedReleaseDate}.`}
+                      ? `Pick a delivery date at checkout (from ${preorder.formattedReleaseDate || 'release'}).`
+                      : `Delivery starts ${preorder.formattedReleaseDate || 'soon'}.`}
                   </div>
                 </div>
               </div>
@@ -167,7 +143,7 @@ export default function SameDayCutoffModal({ isOpen, product, onConfirm, onClose
 
               {preorder.remainingCapacity !== null && (
                 <div style={{ marginTop: 8, fontSize: '0.76rem', fontWeight: 800, color: '#b45309' }}>
-                  Remaining Pre-Order Allocation: {preorder.remainingCapacity} pack{preorder.remainingCapacity === 1 ? '' : 's'}
+                  {preorder.remainingCapacity} pack{preorder.remainingCapacity === 1 ? '' : 's'} left to reserve
                 </div>
               )}
             </div>
@@ -188,7 +164,7 @@ export default function SameDayCutoffModal({ isOpen, product, onConfirm, onClose
               >
                 <Truck size={17} color="#374151" style={{ flexShrink: 0, marginTop: 2 }} />
                 <div style={{ fontSize: '0.78rem', lineHeight: 1.45, color: '#4b5563' }}>
-                  <strong>Dispatch Box Capacity Notice:</strong> Orders {product.dispatch_threshold_operator || '>'} {product.dispatch_threshold_qty || 5} {product.dispatch_threshold_unit || 'packs'} exceed a standard dispatch box and require a dedicated dispatch trip at <strong>{product.dispatch_fee_multiplier || 2}×</strong> the standard zone delivery fee.
+                  <strong>Large Order Delivery:</strong> Orders with more than {product.dispatch_threshold_qty || 5} {product.dispatch_threshold_unit || 'packs'} need a dedicated delivery rider, so the delivery fee is <strong>{product.dispatch_fee_multiplier || 2} times</strong> the standard rate.
                 </div>
               </div>
             )}
@@ -213,9 +189,9 @@ export default function SameDayCutoffModal({ isOpen, product, onConfirm, onClose
               <div style={{ fontSize: '0.88rem', lineHeight: 1.5, color: '#374151' }}>
                 {isPast ? (
                   <>
-                    Orders for this product stop by <strong>{cutoff.cutoffLabel}</strong> for same-day delivery.
-                    Because it is past {cutoff.cutoffLabel}, this item will be scheduled for{' '}
-                    <strong style={{ color: '#dc2626' }}>tomorrow's delivery</strong>.
+                    We have stopped taking same-day orders for this product after{' '}
+                    <strong>{cutoff.cutoffLabel}</strong>. You can still reschedule / pre-order it for{' '}
+                    <strong style={{ color: '#dc2626' }}>next-day delivery</strong>.
                   </>
                 ) : (
                   <>
@@ -266,10 +242,10 @@ export default function SameDayCutoffModal({ isOpen, product, onConfirm, onClose
               boxShadow: '0 4px 14px rgba(192,32,31,0.3)',
             }}
           >
-            {isPreorderMode ? preorder.ctaLabel : 'I Understand'}
+            {isPreorderMode ? preorder.ctaLabel : isPast ? 'Pre-order for Next Day' : 'I Understand'}
           </button>
         </div>
       </div>
-    </>
+    </div>
   );
 }

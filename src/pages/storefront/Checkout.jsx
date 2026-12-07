@@ -1,26 +1,43 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useCart } from '../../context/CartContext';
 import { useToast } from '../../context/ToastContext';
 import { useSettings } from '../../context/SettingsContext';
 import { publicSupabase, customerSupabase } from '../../lib/supabase';
 import { useCustomerAuth } from '../../context/CustomerAuthContext';
 import { profileToPrefill } from '../../lib/customerProfile';
-import { fetchDeliveryZones, matchDeliveryZone } from '../../lib/deliveryMatcher';
+import { fetchDeliveryZones, matchDeliveryZone, resolveSavedDeliveryZone } from '../../lib/deliveryMatcher';
 import { fetchDeliveryPromo, getPromoDeliveryFee } from '../../lib/deliveryPromo';
 import { isQualifyingGuineaFowlBird, getPromoBirdCount } from '../../lib/promoOffers';
 import { validateEmail } from '../../lib/emailValidation';
-import { anyItemPastCutoff } from '../../lib/deliveryCutoff';
+import { anyItemPastCutoff, getCutoffState } from '../../lib/deliveryCutoff';
+import CutoffClosedSheet from '../../components/CutoffClosedSheet';
 import { checkCustomerAlreadyUsedCoupon, isCustomerEligibleForCoupon, getLastCouponError, fetchCouponFromDb, isCouponExpired } from '../../lib/couponValidator';
 import { trackInitiateCheckout, trackAddPaymentInfo, trackPurchase, updateSnapchatUserMatching } from '../../lib/analytics';
 import { getAttribution, formatAttributionForNotes } from '../../lib/attribution';
-import CheckoutDisclaimerModal from '../../components/CheckoutDisclaimerModal';
 import PromoProgressBanner from '../../components/PromoProgressBanner';
+import {
+  buildCheckoutSignature,
+  getOrCreateIdempotencyKey,
+  clearIdempotencyKey,
+  saveLastOrderForTracking,
+  buildQuotePayload,
+} from '../../lib/checkoutUtils';
+import { readCustomerProfile, readSavedAddress } from '../../lib/onboardingProfile';
+import { readSavedDeliveryZone } from '../../components/DeliveryAreaSheet';
 import { verifyCartItemsAvailability } from '../../lib/productAvailability';
-import { evaluateCartPreorders, validatePreorderDeliveryDate, formatReleaseDate } from '../../lib/preorderUtils';
+import {
+  evaluateCartPreorders,
+  validatePreorderDeliveryDate,
+  formatReleaseDate,
+  getLagosDateString,
+  getLagosTomorrowDateString,
+} from '../../lib/preorderUtils';
+import ScheduledOrderConfirmModal from '../../components/ScheduledOrderConfirmModal';
 import { evaluateDispatchCapacitySurcharge } from '../../lib/dispatchPricing';
-import StorefrontCalendar from '../../components/StorefrontCalendar';
-import { ShoppingCart, Truck, CheckCircle, Store, Loader2, Search, MapPin, Tag, X, Copy, Banknote, Send, ClipboardList, Utensils, AlertTriangle, Clock, Lightbulb, Gift, Calendar } from 'lucide-react';
+import { evaluateCartFreeShipping } from '../../lib/freeShipping';
+import { DSDatePicker, ToastNotification } from '../../components/ui';
+import { ShoppingCart, Truck, CheckCircle, Store, Loader2, Search, MapPin, Tag, X, Copy, Banknote, Send, ClipboardList, Utensils, AlertTriangle, Clock, Lightbulb, Gift, Calendar, Plus, Minus, Trash2 } from 'lucide-react';
 
 const SUPABASE_URL        = import.meta.env.VITE_SUPABASE_URL;
 const SUPABASE_ANON_KEY   = import.meta.env.VITE_SUPABASE_ANON_KEY;
@@ -43,30 +60,44 @@ async function notify(type, order) {
   } catch { /* silent */ }
 }
 
-// Paystack branding icon — matches the /menu page button
-const PaystackIcon = ({ size = 20 }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-    <rect x="2" y="3" width="18" height="3.5" rx="1.75" fill="currentColor" />
-    <rect x="2" y="8.5" width="20" height="3.5" rx="1.75" fill="currentColor" />
-    <rect x="2" y="14" width="18" height="3.5" rx="1.75" fill="currentColor" />
-    <rect x="2" y="19.5" width="10" height="3.5" rx="1.75" fill="currentColor" />
-  </svg>
-);
+import PaystackIcon from '../../components/PaystackIcon';
+import CheckoutDisclaimerModal from '../../components/CheckoutDisclaimerModal';
+import { syncExistingPushSubscription } from '../../lib/pushNotifications';
 
 export default function Checkout() {
-  const { items, total, clearCart, cartSessionId, promoteStage, captureContact, markConverted, promoRewardItem, removeItem, syncCartWithDbProducts } = useCart();
+  const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const singleItemId = searchParams.get('itemId');
+  const { items: cartItems, total: cartTotal, clearCart, sessionId, cartSessionId, promoteStage, captureContact, markConverted, promoRewardItem, removeItem, updateQty, syncCartWithDbProducts } = useCart();
+  const activeCartSessionId = sessionId || cartSessionId || null;
+
+  const items = useMemo(() => {
+    if (!singleItemId) return cartItems;
+    const matched = (cartItems || []).filter((i) => String(i.id) === String(singleItemId));
+    return matched.length > 0 ? matched : cartItems;
+  }, [cartItems, singleItemId]);
+
+  const isSingleItemMode = Boolean(singleItemId && (cartItems || []).some((i) => String(i.id) === String(singleItemId)));
+
+  const total = useMemo(() => {
+    if (!isSingleItemMode) return cartTotal;
+    return items.reduce((sum, i) => sum + Number(i.price || 0) * Number(i.qty || 1), 0);
+  }, [isSingleItemMode, items, cartTotal]);
   const { showToast } = useToast();
   const { settings } = useSettings();
   const fmt = (n) => '₦' + Number(n).toLocaleString();
+  const fmtCta = (n) =>
+    '₦' + Number(n || 0).toLocaleString('en-NG', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
   // Availability validation state
   const [unavailableItems, setUnavailableItems] = useState([]);
-  const [isVerifyingAvailability, setIsVerifyingAvailability] = useState(false);
+  const [isVerifyingAvailability, setIsVerifyingAvailability] = useState(() => Boolean(items && items.length > 0));
 
   useEffect(() => {
     let cancelled = false;
     if (!items || items.length === 0) {
       setUnavailableItems([]);
+      setIsVerifyingAvailability(false);
       return;
     }
     setIsVerifyingAvailability(true);
@@ -96,6 +127,7 @@ export default function Checkout() {
   // Delivery state
   const [deliveryType, setDeliveryType] = useState('delivery'); // 'delivery' | 'pickup'
   const [zones, setZones] = useState([]);
+  const [zonesLoaded, setZonesLoaded] = useState(false);
   const [deliveryPromo, setDeliveryPromo] = useState(null);
   const [locationQuery, setLocationQuery] = useState('');
   const [suggestions, setSuggestions] = useState([]);
@@ -103,9 +135,27 @@ export default function Checkout() {
   const [showSuggestions, setShowSuggestions] = useState(false);
   const inputRef = useRef(null);
 
-  // Order form state
-  const [form, setForm] = useState({ firstName: '', lastName: '', phone: '', email: '', address: '', city: 'Lagos', notes: '' });
+  // Order form state (prefilled from Onboarding Sign-Up & Saved Address when available)
+  const [form, setForm] = useState(() => {
+    const prof = readCustomerProfile();
+    const addr = readSavedAddress();
+    const nonPickupAddr = addr && !addr.isPickup ? addr : null;
+    const rawStreet = nonPickupAddr?.street || nonPickupAddr?.details || '';
+    const addressLine = rawStreet
+      ? [rawStreet, nonPickupAddr?.areaName].filter(Boolean).join(', ')
+      : '';
+    return {
+      firstName: prof?.firstName || '',
+      lastName: prof?.lastName || '',
+      phone: prof?.phone || '',
+      email: prof?.email || '',
+      address: addressLine || '',
+      city: 'Lagos',
+      notes: addr?.entryCode ? `Entry Code: ${addr.entryCode}` : '',
+    };
+  });
   const [touched, setTouched] = useState({ firstName: false, lastName: false, phone: false, email: false, address: false, city: false });
+  const [riderNoteOpen, setRiderNoteOpen] = useState(Boolean(form.notes));
 
   // Signed-in customers write orders through the auth client (JWT reaches the
   // RPC → user_id stamped); guests keep the anon client. Prefill from Google.
@@ -134,11 +184,18 @@ export default function Checkout() {
   const [payMethod, setPayMethod] = useState('paystack'); // 'paystack' | 'transfer'
   const activeMethod = (MANUAL_TRANSFER_ENABLED && paystackEnabled) ? payMethod : 'paystack';
 
-  // Disclaimer state
-  const [disclaimerAgreed, setDisclaimerAgreed] = useState(false);
-  const [showDisclaimerModal, setShowDisclaimerModal] = useState(false);
+  // Inline policy agreement (non-blocking) + same-day cutoff ack + authoritative quote
+  const [disclaimerAgreed, setDisclaimerAgreed] = useState(() => {
+    try { return sessionStorage.getItem('smokeyhut_checkout_disclaimer_agreed') === 'true'; } catch { return false; }
+  });
   const [cutoffAck, setCutoffAck] = useState(false);
+  const [cutoffDismissed, setCutoffDismissed] = useState(false);
   const [showCutoffModal, setShowCutoffModal] = useState(false);
+  const [showOrderingNoticeModal, setShowOrderingNoticeModal] = useState(false);
+  const [showScheduleConfirmModal, setShowScheduleConfirmModal] = useState(false);
+  const [serverQuote, setServerQuote] = useState(null);
+  const policyBoxRef = useRef(null);
+  const scheduleSectionRef = useRef(null);
 
   const [stores, setStores] = useState([]);
   const [selectedStoreId, setSelectedStoreId] = useState(null);
@@ -150,14 +207,8 @@ export default function Checkout() {
   const [tempScheduleDate, setTempScheduleDate] = useState('');
   const calendarModalRef = useRef(null);
 
-  const tomorrowDateStr = useMemo(() => {
-    const d = new Date();
-    d.setDate(d.getDate() + 1);
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    return `${y}-${m}-${day}`;
-  }, []);
+  const todayLagos = getLagosDateString();
+  const tomorrowDateStr = getLagosTomorrowDateString();
 
   // Close calendar popup when clicking outside
   useEffect(() => {
@@ -174,20 +225,15 @@ export default function Checkout() {
     };
   }, [isCalendarOpen]);
 
-  // Auto-show disclaimer on initial checkout entry if not yet agreed in this session
-  useEffect(() => {
-    const hasAgreed = sessionStorage.getItem('smokeyhut_checkout_disclaimer_agreed');
-    if (hasAgreed) {
-      setDisclaimerAgreed(true);
-    } else if (items.length > 0) {
-      setShowDisclaimerModal(true);
-    }
-  }, [items.length]);
-
-  const handleAgreeDisclaimer = () => {
-    sessionStorage.setItem('smokeyhut_checkout_disclaimer_agreed', 'true');
-    setDisclaimerAgreed(true);
-    setShowDisclaimerModal(false);
+  const handleToggleDisclaimer = (checked) => {
+    setDisclaimerAgreed(checked);
+    try {
+      if (checked) {
+        sessionStorage.setItem('smokeyhut_checkout_disclaimer_agreed', 'true');
+      } else {
+        sessionStorage.removeItem('smokeyhut_checkout_disclaimer_agreed');
+      }
+    } catch { /* ignore storage errors */ }
   };
 
   // Coupon state
@@ -208,12 +254,36 @@ export default function Checkout() {
       total,
       itemsCount: items.reduce((acc, i) => acc + i.qty, 0),
       itemIds: items.map(i => String(i.id)),
+      items,
     });
   }, [promoteStage]);
 
-  // Fetch zones and active stores on mount
+  // Fetch zones and active stores on mount + apply onboarding area preference
   useEffect(() => {
-    fetchDeliveryZones(publicSupabase).then(setZones);
+    fetchDeliveryZones(publicSupabase).then((loadedZones) => {
+      setZones(loadedZones);
+      setZonesLoaded(true);
+      const savedAddr = readSavedAddress();
+      const savedZone = readSavedDeliveryZone();
+      if (savedAddr?.isPickup || savedZone?.isPickup) {
+        setDeliveryType('pickup');
+      } else {
+        const savedCandidate = {
+          areaId: savedAddr?.areaId ?? savedZone?.areaId ?? null,
+          zoneId: savedAddr?.zoneId ?? savedZone?.zoneId ?? null,
+          areaName: savedAddr?.areaName || savedZone?.areaName || savedZone?.label || '',
+          zoneName: savedAddr?.zoneName || savedZone?.zoneName || '',
+          label: savedZone?.label || savedAddr?.label || '',
+        };
+        if ((savedCandidate.areaId != null || savedCandidate.areaName) && loadedZones?.length) {
+          const hit = resolveSavedDeliveryZone(savedCandidate, loadedZones);
+          if (hit) {
+            setSelectedMatch(hit);
+            setLocationQuery(hit.area ? hit.area.name : hit.zone.name);
+          }
+        }
+      }
+    });
     fetchDeliveryPromo(publicSupabase).then(setDeliveryPromo);
     publicSupabase
       .from('stores')
@@ -239,9 +309,69 @@ export default function Checkout() {
     }
   }, [locationQuery, zones]);
 
+  const savedAddr = useMemo(() => readSavedAddress(), []);
+  const savedZone = useMemo(() => readSavedDeliveryZone(), []);
+  const savedNonPickupAddr = useMemo(
+    () => (savedAddr && !savedAddr.isPickup ? savedAddr : null),
+    [savedAddr]
+  );
+  const savedNonPickupZone = useMemo(
+    () => (savedZone && !savedZone.isPickup && !/pickup/i.test(String(savedZone.label || '')) ? savedZone : null),
+    [savedZone]
+  );
+  const savedAreaCandidate = savedNonPickupAddr?.areaName || savedNonPickupZone?.areaName || savedNonPickupZone?.label || '';
+  const savedZoneSelection = useMemo(() => {
+    if (savedNonPickupAddr?.areaName) {
+      return {
+        areaId: savedNonPickupAddr.areaId ?? savedNonPickupZone?.areaId ?? null,
+        zoneId: savedNonPickupAddr.zoneId ?? savedNonPickupZone?.zoneId ?? null,
+        areaName: savedNonPickupAddr.areaName,
+        zoneName: savedNonPickupAddr.zoneName || savedNonPickupZone?.zoneName || '',
+        label: savedNonPickupAddr.label || savedNonPickupAddr.areaName,
+      };
+    }
+    if (savedNonPickupZone) {
+      return {
+        areaId: savedNonPickupZone.areaId ?? null,
+        zoneId: savedNonPickupZone.zoneId ?? null,
+        areaName: savedNonPickupZone.areaName || savedNonPickupZone.label || '',
+        zoneName: savedNonPickupZone.zoneName || '',
+        label: savedNonPickupZone.label || savedNonPickupZone.areaName || '',
+      };
+    }
+    return null;
+  }, [savedNonPickupAddr, savedNonPickupZone]);
   const VAT = 200;
   const isPickup = deliveryType === 'pickup';
-  const baseZoneFee = isPickup ? 0 : (selectedMatch?.zone?.price ?? 0);
+  const matchedLiveZone = useMemo(() => {
+    if (selectedMatch?.zone) return selectedMatch;
+    if (isPickup || !savedZoneSelection || !zones?.length) return null;
+    return resolveSavedDeliveryZone(savedZoneSelection, zones);
+  }, [selectedMatch, isPickup, savedZoneSelection, zones]);
+  const rawSavedPrice = Number(savedNonPickupAddr?.price || savedNonPickupZone?.price || 0);
+  const baseZoneFee = isPickup
+    ? 0
+    : Number(matchedLiveZone?.zone?.price ?? (rawSavedPrice > 0 ? rawSavedPrice : 0));
+  const resolvedAreaName =
+    matchedLiveZone?.area?.name ||
+    matchedLiveZone?.zone?.name ||
+    savedNonPickupAddr?.areaName ||
+    savedNonPickupZone?.areaName ||
+    (savedNonPickupZone?.label && !/pickup/i.test(savedNonPickupZone.label) ? savedNonPickupZone.label : '') ||
+    '';
+  const resolvedStreetAddress =
+    form.address?.trim() ||
+    savedNonPickupAddr?.street?.trim() ||
+    savedNonPickupAddr?.details?.trim() ||
+    '';
+  const hasValidDeliveryZone = Boolean(resolvedAreaName && (matchedLiveZone?.zone || baseZoneFee > 0));
+  const hasValidDeliveryAddress = Boolean(resolvedStreetAddress);
+  const displayZone = resolvedAreaName || 'Select delivery zone';
+  const displayAddress = form.address?.trim()
+    ? form.address.trim()
+    : resolvedStreetAddress
+      ? [resolvedStreetAddress, resolvedAreaName, savedNonPickupAddr?.state || 'Lagos State'].filter(Boolean).join(', ')
+      : 'Add street address';
 
   const cartPreorders = useMemo(() => evaluateCartPreorders(items), [items]);
   const earliestAllowedScheduleDate = useMemo(() => {
@@ -252,50 +382,126 @@ export default function Checkout() {
     }
     return tomorrowDateStr;
   }, [cartPreorders.hasPreorder, cartPreorders.minDeliveryDate, tomorrowDateStr]);
+  const unavailableIdSet = useMemo(
+    () => new Set(unavailableItems.map((u) => String(u.id))),
+    [unavailableItems]
+  );
+  const pastCutoffItems = useMemo(
+    () => items.filter((it) => !unavailableIdSet.has(String(it.id)) && getCutoffState(it).isPastCutoff),
+    [items, unavailableIdSet]
+  );
+  const hasPastCutoffItems = pastCutoffItems.length > 0;
+  const hasSameDayItemsWithCutoff = hasPastCutoffItems && items.length > pastCutoffItems.length;
+  const cutoffToastShownRef = useRef(false);
+  const primaryCutoffLabel = useMemo(
+    () => (pastCutoffItems.length > 0 ? getCutoffState(pastCutoffItems[0]).cutoffLabel || '3:00 PM' : '3:00 PM'),
+    [pastCutoffItems]
+  );
+
+  useEffect(() => {
+    if (!hasPastCutoffItems || isVerifyingAvailability || cutoffToastShownRef.current) return;
+    cutoffToastShownRef.current = true;
+    const itemName = pastCutoffItems.length === 1
+      ? pastCutoffItems[0].name
+      : `${pastCutoffItems.length} items`;
+    showToast(
+      hasSameDayItemsWithCutoff ? 'Mixed cart — next-day delivery' : 'Available for tomorrow',
+      hasSameDayItemsWithCutoff
+        ? `${itemName} passed the ${primaryCutoffLabel} cutoff. Schedule the whole cart for tomorrow or remove it for same-day delivery.`
+        : `${itemName} can't be delivered today (cutoff ${primaryCutoffLabel}). Schedule for tomorrow or remove it to pick another item.`,
+      'info'
+    );
+  }, [hasPastCutoffItems, hasSameDayItemsWithCutoff, isVerifyingAvailability, pastCutoffItems, primaryCutoffLabel, showToast]);
+  const cutoffRequiresResolution =
+    hasPastCutoffItems && (!isScheduled || !scheduleDate || scheduleDate < earliestAllowedScheduleDate);
+
+  // Show the bottom-pinned cutoff modal on Checkout when Lagos time has reached/passed an item's cutoff
+  // without forcing scheduling before the user chooses to schedule or remove the affected item(s).
+  useEffect(() => {
+    if (!hasPastCutoffItems) {
+      setShowCutoffModal(false);
+      setCutoffDismissed(false);
+      setCutoffAck(false);
+      return;
+    }
+    if (!cutoffRequiresResolution) {
+      setCutoffAck(true);
+      return;
+    }
+    if (!isVerifyingAvailability && !cutoffDismissed) {
+      setShowCutoffModal(true);
+    }
+  }, [hasPastCutoffItems, cutoffRequiresResolution, isVerifyingAvailability, cutoffDismissed]);
+
   const dispatchSurcharge = useMemo(
     () => evaluateDispatchCapacitySurcharge(items, baseZoneFee, deliveryType),
     [items, baseZoneFee, deliveryType]
   );
 
-  const prevDispatchTriggeredRef = useRef(false);
-  useEffect(() => {
-    if (dispatchSurcharge.triggered && !prevDispatchTriggeredRef.current && !isPickup) {
-      showToast(
-        `Dedicated Dispatch (${dispatchSurcharge.appliedMultiplier}× Delivery Fee)`,
-        dispatchSurcharge.customerMessage,
-        'info'
-      );
-    }
-    prevDispatchTriggeredRef.current = dispatchSurcharge.triggered;
-  }, [dispatchSurcharge.triggered, dispatchSurcharge.appliedMultiplier, dispatchSurcharge.customerMessage, isPickup, showToast]);
+  const preorderRequiresFutureDate = Boolean(
+    cartPreorders.hasPreorder &&
+      cartPreorders.latestReleaseDate &&
+      cartPreorders.latestReleaseDate > todayLagos
+  );
 
   // Synchronize pre-order scheduling defaults when cartPreorders changes
   useEffect(() => {
     if (!cartPreorders.hasPreorder) return;
-    if (cartPreorders.effectiveSchedulingMode === 'schedule_at_checkout') {
+    if (preorderRequiresFutureDate && cartPreorders.effectiveSchedulingMode === 'schedule_at_checkout') {
       setIsScheduled(true);
       if (!scheduleDate || scheduleDate < earliestAllowedScheduleDate) {
         setScheduleDate(earliestAllowedScheduleDate);
         setTempScheduleDate(earliestAllowedScheduleDate);
       }
-    } else if (scheduleDate && scheduleDate < earliestAllowedScheduleDate) {
+    } else if (isScheduled && scheduleDate && scheduleDate < earliestAllowedScheduleDate) {
       setScheduleDate(earliestAllowedScheduleDate);
       setTempScheduleDate(earliestAllowedScheduleDate);
     }
-  }, [cartPreorders.hasPreorder, cartPreorders.effectiveSchedulingMode, earliestAllowedScheduleDate, scheduleDate]);
+  }, [cartPreorders.hasPreorder, cartPreorders.effectiveSchedulingMode, preorderRequiresFutureDate, earliestAllowedScheduleDate, isScheduled, scheduleDate]);
 
-  const allFreeShipping = items.length > 0 && items.every(i => i.free_shipping === true);
+  // Prevent stale overnight tabs or local state from ever retaining today/past as scheduled date
+  useEffect(() => {
+    if (isScheduled && scheduleDate && scheduleDate < earliestAllowedScheduleDate) {
+      setScheduleDate(earliestAllowedScheduleDate);
+      setTempScheduleDate(earliestAllowedScheduleDate);
+    }
+  }, [isScheduled, scheduleDate, earliestAllowedScheduleDate]);
+
+  const canSwitchScheduledToToday = !hasPastCutoffItems && !preorderRequiresFutureDate;
+  const scheduleLockedReason = hasPastCutoffItems
+    ? `today's ${primaryCutoffLabel} cutoff has passed`
+    : preorderRequiresFutureDate
+      ? `this item releases on ${cartPreorders.formattedLatestReleaseDate || cartPreorders.latestReleaseDate}`
+      : '';
+
+  const freeShippingEval = useMemo(
+    () => evaluateCartFreeShipping(items, {
+      areaName: resolvedAreaName,
+      zoneId: matchedLiveZone?.zone?.id ?? null,
+      hasValidDeliveryZone,
+    }),
+    [items, resolvedAreaName, matchedLiveZone?.zone?.id, hasValidDeliveryZone]
+  );
+  const allFreeShipping = freeShippingEval.qualifies;
+  const productCustomDeliveryFee = !isPickup && !dispatchSurcharge.triggered && freeShippingEval.hasCustomFeeOverride
+    ? freeShippingEval.customDeliveryFee
+    : null;
   const qualifyingBirdCount = items.reduce((acc, i) => acc + (getPromoBirdCount(i) * (Number(i.qty) || 0)), 0);
   const promoFreeDelivery = !isPickup && !dispatchSurcharge.triggered && promoRewardItem?.is_free_delivery === true && qualifyingBirdCount >= 3;
-  const promoFee = !isPickup && !dispatchSurcharge.triggered && selectedMatch
-    ? getPromoDeliveryFee(deliveryPromo, items, selectedMatch.area?.name || '', selectedMatch.zone.price)
+  const promoFee = !isPickup && !dispatchSurcharge.triggered && matchedLiveZone
+    ? getPromoDeliveryFee(deliveryPromo, items, matchedLiveZone.area?.name || '', matchedLiveZone.zone.price)
     : null;
-  const promoApplied = promoFee !== null && !allFreeShipping && !dispatchSurcharge.triggered;
+  const promoApplied = promoFee !== null && !allFreeShipping && productCustomDeliveryFee === null && !dispatchSurcharge.triggered;
+  const isLegitFreeDelivery = allFreeShipping || promoFreeDelivery || (promoApplied && promoFee === 0);
   const deliveryFee = isPickup
     ? 0
     : dispatchSurcharge.triggered
       ? dispatchSurcharge.finalFee
-      : (allFreeShipping || promoFreeDelivery ? 0 : (promoApplied ? promoFee : baseZoneFee));
+      : (allFreeShipping || promoFreeDelivery
+          ? 0
+          : productCustomDeliveryFee !== null
+            ? productCustomDeliveryFee
+            : (promoApplied ? promoFee : baseZoneFee));
 
   // Dynamically recalculate discount based on current cart total & delivery fee
   const couponDiscount = useMemo(() => {
@@ -310,6 +516,44 @@ export default function Checkout() {
   }, [appliedCoupon, total, deliveryFee]);
 
   const amountToPayNow = Math.max(0, total + deliveryFee - couponDiscount) + VAT;
+
+  // Authoritative server quote sync (matches `create_storefront_order` pricing 1:1)
+  useEffect(() => {
+    if (!items || items.length === 0) {
+      setServerQuote(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const quoteInput = buildQuotePayload({
+          items,
+          deliveryZone: isPickup ? 'Store Pickup' : (matchedLiveZone?.zone?.name || matchedLiveZone?.area?.name || resolvedAreaName || ''),
+          deliveryArea: isPickup ? '' : (matchedLiveZone?.area?.name || resolvedAreaName || ''),
+          couponCode: appliedCoupon?.code || null,
+          customerPhone: form.phone || null,
+          customerEmail: form.email || null,
+          baseDeliveryFee: baseZoneFee,
+        });
+        const { data, error } = await publicSupabase.rpc('quote_checkout', { p: quoteInput });
+        if (!cancelled && !error && data && typeof data === 'object') {
+          setServerQuote(data);
+        }
+      } catch {
+        // Offline / pre-migration fallback uses client estimate
+      }
+    }, 180);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [items, isPickup, matchedLiveZone, resolvedAreaName, appliedCoupon?.code, form.phone, form.email, baseZoneFee]);
+
+  const effectiveSubtotal = serverQuote?.valid ? Number(serverQuote.subtotal) : total;
+  const effectiveDeliveryFee = serverQuote?.valid ? Number(serverQuote.delivery_fee) : deliveryFee;
+  const effectiveDiscount = serverQuote?.valid ? Number(serverQuote.discount_amount) : couponDiscount;
+  const effectiveVat = serverQuote?.valid ? Number(serverQuote.vat_amount) : VAT;
+  const effectiveTotal = serverQuote?.valid ? Number(serverQuote.total) : amountToPayNow;
 
   const applyCoupon = async () => {
     const code = couponCode.trim().toUpperCase();
@@ -414,6 +658,12 @@ export default function Checkout() {
       setSelectedMatch(null);
       setLocationQuery('');
       if (stores.length > 0) setSelectedStoreId(stores[0].id);
+    } else if (type === 'delivery' && !selectedMatch && savedZoneSelection && zones.length > 0) {
+      const hit = resolveSavedDeliveryZone(savedZoneSelection, zones);
+      if (hit) {
+        setSelectedMatch(hit);
+        setLocationQuery(hit.area ? hit.area.name : hit.zone.name);
+      }
     }
   };
 
@@ -449,14 +699,14 @@ export default function Checkout() {
       const pickupStore = stores.find(s => s.id === selectedStoreId);
       const deliveryAddress = isPickup
         ? `Store Pickup — ${pickupStore?.name || 'Store'}`
-        : `${form.address}, ${selectedMatch?.area?.name || selectedMatch?.zone?.name || form.city}`;
-      const deliveryZoneName = isPickup ? 'Store Pickup' : (selectedMatch?.area?.name || selectedMatch?.zone?.name || '');
+        : `${form.address}, ${matchedLiveZone?.area?.name || matchedLiveZone?.zone?.name || resolvedAreaName || form.city}`;
+      const deliveryZoneName = isPickup ? 'Store Pickup' : (matchedLiveZone?.area?.name || matchedLiveZone?.zone?.name || resolvedAreaName || '');
 
       captureContact({
         name: customerName,
         phone: form.phone,
         email: form.email,
-        deliveryAddress: form.address ? deliveryAddress : null,
+        deliveryAddress: hasValidDeliveryAddress ? deliveryAddress : null,
         deliveryZone: deliveryZoneName || null,
       });
 
@@ -469,17 +719,27 @@ export default function Checkout() {
           city: form.city,
           address: form.address,
         });
+        syncExistingPushSubscription({
+          customerPhone: form.phone,
+          customerEmail: form.email,
+          customer: user,
+        }).catch(() => {});
       }
     }
   };
 
-  const buildOrderPayload = (method, currentItems = items) => {
+  const buildOrderPayload = (method, currentItems = items, idempotencyKey = null, freshQuote = null) => {
     const customerName = `${form.firstName} ${form.lastName}`.trim();
     const pickupStore = stores.find(s => s.id === selectedStoreId);
     const deliveryAddress = isPickup
       ? `Store Pickup — ${pickupStore?.name || 'Store'}`
-      : `${form.address}, ${selectedMatch?.area?.name || selectedMatch?.zone?.name || form.city}`;
-    const deliveryZoneName = isPickup ? 'Store Pickup' : (selectedMatch?.area?.name || selectedMatch?.zone?.name || '');
+      : displayAddress;
+    const deliveryZoneName = isPickup
+      ? 'Store Pickup'
+      : resolvedAreaName;
+    const deliveryAreaName = isPickup
+      ? ''
+      : (matchedLiveZone?.area?.name || resolvedAreaName);
     const isPromoFreeDeliveryActive = promoFreeDelivery && promoRewardItem?.is_free_delivery;
     const effectivePromoReward = isPromoFreeDeliveryActive ? promoRewardItem : (promoRewardItem?.is_free_delivery ? null : promoRewardItem);
 
@@ -494,7 +754,7 @@ export default function Checkout() {
       orderNotes += ` [Dedicated Dispatch ${dispatchSurcharge.appliedMultiplier}x]`;
     }
     if (isScheduled && scheduleDate) {
-      orderNotes += ` [Scheduled Delivery: ${scheduleDate}] [Rescheduled]`;
+      orderNotes += ` [Scheduled Delivery: ${scheduleDate}]`;
     }
     if (attrNote) {
       orderNotes += ` ${attrNote}`;
@@ -503,41 +763,48 @@ export default function Checkout() {
       orderNotes += '\n' + form.notes;
     }
 
+    const q = freshQuote?.valid ? freshQuote : (serverQuote?.valid ? serverQuote : null);
+
     return {
       customer_name: customerName,
       customer_email: form.email || null,
       customer_phone: form.phone,
       delivery_address: deliveryAddress,
       delivery_zone: deliveryZoneName || null,
+      delivery_area: deliveryAreaName || null,
       store_id: selectedStoreId,
       payment_method: method,
-      total: amountToPayNow,
-      delivery_fee: deliveryFee,
+      total: q ? Number(q.total) : effectiveTotal,
+      delivery_fee: q ? Number(q.delivery_fee) : effectiveDeliveryFee,
       base_delivery_fee: baseZoneFee,
       coupon_code: appliedCoupon?.code || null,
-      coupon_discount: couponDiscount,
+      coupon_discount: q ? Number(q.discount_amount) : effectiveDiscount,
       promo_id: effectivePromoReward?.promo_id || null,
       status: 'pending',
-      session_id: cartSessionId || null,
+      session_id: activeCartSessionId || null,
+      idempotency_key: idempotencyKey || null,
+      insert_items_atomically: true,
       traffic_source: attr?.traffic_source || null,
       utm_source: attr?.utm_source || null,
       utm_medium: attr?.utm_medium || null,
       utm_campaign: attr?.utm_campaign || null,
       ad_click_id: attr?.ad_click_id || null,
       scheduled_delivery_date: isScheduled && scheduleDate ? scheduleDate : null,
-      delivery_status: isScheduled && scheduleDate ? 'Rescheduled' : null,
+      delivery_status: isScheduled && scheduleDate ? 'Scheduled' : null,
       is_preorder: cartPreorders.hasPreorder,
       preorder_release_date: cartPreorders.latestReleaseDate || null,
       items: currentItems.map(i => ({
         id: i.variant_id || i.id || null,
+        product_id: i.variant_id || i.id || null,
         variant_id: i.variant_id || i.id || null,
         parent_group_key: i.parent_group_key || null,
+        group_id: i.parent_group_key || i.group_id || null,
         parent_name: i.parent_name || null,
         variant_label: i.variant_label || null,
         name: i.name,
         price: i.price,
         qty: i.qty,
-        is_promo_reward: i.is_promo_reward || false,
+        is_promo_reward: Boolean(i.is_promo_reward || (!i.variant_id && !i.id)),
         is_preorder: Boolean(i.preorder_enabled || i.is_preorder),
         preorder_release_date: i.preorder_release_date || null,
         preorder_scheduling_mode: i.preorder_scheduling_mode || null,
@@ -546,46 +813,20 @@ export default function Checkout() {
     };
   };
 
-  const insertOrderItemsWithSnapshots = async (orderId, itemsSnapshot) => {
-    const richRows = itemsSnapshot.map(i => ({
-      order_id: orderId,
-      product_id: i.variant_id || i.id || null,
-      name: i.name,
-      price: i.price,
-      qty: i.qty,
-      is_preorder: Boolean(i.preorder_enabled || i.is_preorder),
-      preorder_release_date: i.preorder_release_date || null,
-      preorder_snapshot: (i.preorder_enabled || i.is_preorder)
-        ? {
-            release_date: i.preorder_release_date || null,
-            scheduling_mode: i.preorder_scheduling_mode || 'schedule_after_release',
-            message: i.preorder_message || null,
-          }
-        : null,
-      dispatch_rule_snapshot: i.dispatch_surcharge_enabled
-        ? {
-            threshold_qty: i.dispatch_threshold_qty,
-            threshold_operator: i.dispatch_threshold_operator,
-            fee_multiplier: i.dispatch_fee_multiplier,
-          }
-        : null,
-    }));
-    const { error } = await publicSupabase.from('order_items').insert(richRows);
-    if (error) {
-      await publicSupabase.from('order_items').insert(
-        itemsSnapshot.map(i => ({ order_id: orderId, product_id: i.variant_id || i.id || null, name: i.name, price: i.price, qty: i.qty }))
-      );
-    }
-  };
-
   const validateForm = () => {
     // Mark all fields touched so inline errors appear
     setTouched({ firstName: true, lastName: true, phone: true, email: true, address: true, city: true });
-    if (!form.firstName.trim() || !form.lastName.trim() || !form.phone.trim() || !form.email.trim()) {
-      showToast('Required fields missing', 'Please fill in all required fields', 'error');
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      showToast('You are offline', 'Please connect to the internet before placing your order.', 'error');
       return false;
     }
-    if (!/^\d{11}$/.test(form.phone.trim())) {
+    if (!form.firstName.trim() || !form.phone.trim() || !form.email.trim()) {
+      showToast('Contact details required', 'Please enter your name, phone number, and email for payment.', 'error');
+      return false;
+    }
+    const digitsPhone = form.phone.replace(/\D/g, '');
+    if (digitsPhone.length < 10) {
+      showToast('Invalid phone number', 'Please enter a valid 11-digit Nigerian phone number.', 'error');
       return false;
     }
     const emailCheck = validateEmail(form.email);
@@ -593,23 +834,35 @@ export default function Checkout() {
       showToast('Invalid email', emailCheck.error || 'Please enter a valid email address', 'error');
       return false;
     }
-    if (!isPickup && (!form.address.trim() || !form.city.trim())) {
-      showToast('Address required', 'Please enter your delivery address and city', 'error');
+    if (!isPickup && !zonesLoaded && zones.length === 0) {
+      showToast('Loading delivery zones', 'Please wait a moment while we load live delivery fees.', 'info');
       return false;
     }
-    if (!isPickup && !selectedMatch) {
-      showToast('Location required', 'Please select your delivery area', 'error');
-      inputRef.current?.focus();
+    if (!isPickup && !hasValidDeliveryZone) {
+      showToast('Delivery zone required', 'Please select your Lagos delivery zone to calculate your delivery fee.', 'error');
+      return false;
+    }
+    if (!isPickup && !isLegitFreeDelivery && baseZoneFee <= 0) {
+      showToast('Delivery fee unavailable', 'Please re-select your delivery zone so we can calculate your delivery fee.', 'error');
+      return false;
+    }
+    if (!isPickup && !hasValidDeliveryAddress) {
+      showToast('Street address required', 'Please enter your full street address for delivery.', 'error');
       return false;
     }
     if (items.length === 0) {
       showToast('Cart is empty', 'Add items to your cart first', 'error');
       return false;
     }
+    const liveTomorrowLagos = getLagosTomorrowDateString();
     if (cartPreorders.hasPreorder) {
       const preorderCheck = validatePreorderDeliveryDate(isScheduled ? scheduleDate : '', cartPreorders);
       if (!preorderCheck.isValid) {
         showToast('Pre-Order Delivery Date', preorderCheck.error, 'error');
+        return false;
+      }
+      if (isScheduled && (!scheduleDate || scheduleDate < liveTomorrowLagos)) {
+        showToast('Invalid Date', 'Scheduled delivery is only available for tomorrow and future dates. For same-day delivery, please turn off scheduling.', 'error');
         return false;
       }
     } else if (isScheduled) {
@@ -617,7 +870,7 @@ export default function Checkout() {
         showToast('Delivery Date required', 'Please select a delivery date for your scheduled order', 'error');
         return false;
       }
-      if (scheduleDate < tomorrowDateStr) {
+      if (scheduleDate < liveTomorrowLagos) {
         showToast('Invalid Date', 'Scheduled delivery is only available for tomorrow and future dates. For same-day delivery, please turn off scheduling.', 'error');
         return false;
       }
@@ -638,7 +891,7 @@ export default function Checkout() {
   };
 
   const handleBankTransfer = async (skipCutoffGate = false) => {
-    if (skipCutoffGate !== true && anyItemPastCutoff(items) && !cutoffAck) {
+    if (skipCutoffGate !== true && cutoffRequiresResolution) {
       setShowCutoffModal(true);
       return;
     }
@@ -675,9 +928,8 @@ export default function Checkout() {
       itemsSnapshot.push({ id: promoRewardItem.productId || null, name: promoRewardItem.name, price: 0, qty: promoRewardItem.qty, is_promo_reward: true });
     }
     if (appliedCoupon?.type === 'free_guinea_fowl') {
-      itemsSnapshot.push({ id: null, name: 'Free Guinea Fowl (Promo)', price: 0, qty: 1 });
+      itemsSnapshot.push({ id: null, name: 'Free Guinea Fowl (Promo)', price: 0, qty: 1, is_promo_reward: true });
     }
-    const amountSnapshot = amountToPayNow;
     setProcessing(true);
 
     const stockFailures = await checkStock(itemsSnapshot);
@@ -690,14 +942,49 @@ export default function Checkout() {
       return;
     }
 
+    let freshQuote = null;
+    try {
+      const { data: qData } = await publicSupabase.rpc('quote_checkout', {
+        p: buildQuotePayload({
+          items: itemsSnapshot,
+          deliveryZone: isPickup ? 'Store Pickup' : (matchedLiveZone?.zone?.name || matchedLiveZone?.area?.name || resolvedAreaName || ''),
+          deliveryArea: isPickup ? '' : (matchedLiveZone?.area?.name || resolvedAreaName || ''),
+          couponCode: appliedCoupon?.code || null,
+          customerPhone: form.phone || null,
+          customerEmail: form.email || null,
+          baseDeliveryFee: baseZoneFee,
+        }),
+      });
+      if (qData && typeof qData === 'object') {
+        if (qData.valid === false) {
+          showToast('Order validation failed', qData.errors?.[0] || 'Please review your basket.', 'error');
+          setProcessing(false);
+          return;
+        }
+        freshQuote = qData;
+        setServerQuote(qData);
+      }
+    } catch { /* fallback to verified local quote */ }
+
+    const amountSnapshot = freshQuote?.valid ? Number(freshQuote.total) : effectiveTotal;
+    const signature = buildCheckoutSignature({
+      items: itemsSnapshot,
+      deliveryType,
+      deliveryZone: isPickup ? 'Store Pickup' : (matchedLiveZone?.zone?.name || matchedLiveZone?.area?.name || resolvedAreaName || ''),
+      deliveryArea: isPickup ? '' : (matchedLiveZone?.area?.name || resolvedAreaName || ''),
+      storeId: selectedStoreId,
+      couponCode: appliedCoupon?.code || '',
+      scheduleDate: isScheduled ? scheduleDate : '',
+    });
+    const idempotencyKey = getOrCreateIdempotencyKey(signature);
+
     let orderId;
     try {
-      const payload = buildOrderPayload('bank_transfer', itemsSnapshot);
+      const payload = buildOrderPayload('bank_transfer', itemsSnapshot, idempotencyKey, freshQuote);
       payload.notes = payload.notes + `\nTransfer Name: ${transferName.trim()}`;
       const { data, error } = await orderClient.rpc('create_storefront_order', { p: payload });
       if (error) throw error;
       orderId = data;
-      await insertOrderItemsWithSnapshots(orderId, itemsSnapshot);
     } catch (err) {
       showToast('Failed to place order', err.message, 'error');
       setProcessing(false);
@@ -707,32 +994,20 @@ export default function Checkout() {
     const customerName = `${form.firstName} ${form.lastName}`.trim();
     const deliveryLine = isPickup
       ? `Store Pickup — ${stores.find(s => s.id === selectedStoreId)?.name || 'Store'}`
-      : `${form.address}, ${selectedMatch?.area?.name || selectedMatch?.zone?.name || form.city}`;
+      : displayAddress;
 
-    // Send instant real-time broadcast to operations dashboard
-    try {
-      orderClient.channel('ops_context_system_broadcast').send({
-        type: 'broadcast',
-        event: 'new_order_alert',
-        payload: {
-          id: orderId,
-          order_ref: orderId,
-          customer_name: customerName,
-          customer_phone: form.phone,
-          customer_email: form.email,
-          total: Number(amountSnapshot),
-          status: 'pending',
-          payment_method: 'bank_transfer',
-          delivery_address: deliveryLine,
-          created_at: new Date().toISOString()
-        }
-      });
-    } catch {}
+    saveLastOrderForTracking({
+      orderId,
+      contact: form.phone || form.email,
+      total: Number(amountSnapshot),
+    });
+    clearIdempotencyKey();
 
     trackPurchase({
       orderId,
       total: Number(amountSnapshot),
       itemsCount: itemsSnapshot.reduce((acc, i) => acc + i.qty, 0),
+      items: itemsSnapshot,
       currency: 'NGN',
       customer: {
         email: form.email,
@@ -749,7 +1024,11 @@ export default function Checkout() {
       markConverted(orderId);
     }
 
-    clearCart();
+    if (isSingleItemMode && singleItemId) {
+      removeItem(singleItemId);
+    } else {
+      clearCart();
+    }
     await incrementCouponUse();
     setTransferName('');
     setTransferConfirmed(false);
@@ -767,7 +1046,7 @@ export default function Checkout() {
   };
 
   const handlePaystack = async (skipCutoffGate = false) => {
-    if (skipCutoffGate !== true && !cartPreorders.hasPreorder && anyItemPastCutoff(items) && !cutoffAck) {
+    if (skipCutoffGate !== true && cutoffRequiresResolution) {
       setShowCutoffModal(true);
       return;
     }
@@ -804,7 +1083,7 @@ export default function Checkout() {
       itemsSnapshot.push({ id: promoRewardItem.productId || null, name: promoRewardItem.name, price: 0, qty: promoRewardItem.qty, is_promo_reward: true });
     }
     if (appliedCoupon?.type === 'free_guinea_fowl') {
-      itemsSnapshot.push({ id: null, name: 'Free Guinea Fowl (Promo)', price: 0, qty: 1 });
+      itemsSnapshot.push({ id: null, name: 'Free Guinea Fowl (Promo)', price: 0, qty: 1, is_promo_reward: true });
     }
     setProcessing(true);
 
@@ -819,24 +1098,70 @@ export default function Checkout() {
     }
 
     try {
+      let freshQuote = null;
+      try {
+        const { data: qData } = await publicSupabase.rpc('quote_checkout', {
+          p: buildQuotePayload({
+            items: itemsSnapshot,
+            deliveryZone: isPickup ? 'Store Pickup' : (matchedLiveZone?.zone?.name || matchedLiveZone?.area?.name || resolvedAreaName || ''),
+            deliveryArea: isPickup ? '' : (matchedLiveZone?.area?.name || resolvedAreaName || ''),
+            couponCode: appliedCoupon?.code || null,
+            customerPhone: form.phone || null,
+            customerEmail: form.email || null,
+            baseDeliveryFee: baseZoneFee,
+          }),
+        });
+        if (qData && typeof qData === 'object') {
+          if (qData.valid === false) {
+            showToast('Order validation failed', qData.errors?.[0] || 'Please review your basket.', 'error');
+            setProcessing(false);
+            return;
+          }
+          freshQuote = qData;
+          setServerQuote(qData);
+        }
+      } catch { /* fallback to verified local quote */ }
+
+      const quotedAmount = freshQuote?.valid ? Number(freshQuote.total) : effectiveTotal;
+
       trackAddPaymentInfo({
-        total: Number(amountToPayNow),
+        total: quotedAmount,
         itemsCount: itemsSnapshot.reduce((acc, i) => acc + i.qty, 0),
+        items: itemsSnapshot,
       });
 
-      // Hidden until paid: the webhook flips pending_payment -> pending.
+      const signature = buildCheckoutSignature({
+        items: itemsSnapshot,
+        deliveryType,
+        deliveryZone: isPickup ? 'Store Pickup' : (matchedLiveZone?.zone?.name || matchedLiveZone?.area?.name || resolvedAreaName || ''),
+        deliveryArea: isPickup ? '' : (matchedLiveZone?.area?.name || resolvedAreaName || ''),
+        storeId: selectedStoreId,
+        couponCode: appliedCoupon?.code || '',
+        scheduleDate: isScheduled ? scheduleDate : '',
+      });
+      const idempotencyKey = getOrCreateIdempotencyKey(signature);
+
+      // Hidden until paid: the webhook flips pending_payment -> processing.
       // No notify() and no clearCart() here — email fires on payment,
       // cart clears on the success page.
-      const payload = buildOrderPayload('paystack', itemsSnapshot);
+      const payload = buildOrderPayload('paystack', itemsSnapshot, idempotencyKey, freshQuote);
       payload.status = 'pending_payment';
       const { data: orderId, error } = await orderClient.rpc('create_storefront_order', { p: payload });
       if (error) throw error;
-      await insertOrderItemsWithSnapshots(orderId, itemsSnapshot);
+
+      const correlationId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `chk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 
       const res = await fetch(`${SUPABASE_URL}/functions/v1/initialize-payment`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${SUPABASE_ANON_KEY}`, 'apikey': SUPABASE_ANON_KEY },
-        body: JSON.stringify({ order_id: orderId, origin: window.location.origin }),
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${SUPABASE_ANON_KEY}`,
+          'apikey': SUPABASE_ANON_KEY,
+        },
+        body: JSON.stringify({ order_id: orderId, origin: window.location.origin, correlation_id: correlationId }),
       });
       const data = await res.json();
       if (!res.ok || !data.authorization_url) throw new Error(data.error || 'Could not start payment');
@@ -851,15 +1176,37 @@ export default function Checkout() {
         address: form.address,
       };
 
+      const compactOrderItems = itemsSnapshot.map((i) => ({
+        id: i.id,
+        name: i.name,
+        category_id: i.category_id || i.category || '',
+        price: Number(i.price) || 0,
+        qty: Math.max(1, Number(i.qty) || 1),
+      }));
+
       try {
         sessionStorage.setItem('pending_paystack_order', JSON.stringify({
           orderId,
-          amount: Number(amountToPayNow),
+          amount: quotedAmount,
           numItems: itemsSnapshot.reduce((acc, i) => acc + i.qty, 0),
           customer: customerData,
+          items: compactOrderItems,
+          singleItemId: isSingleItemMode ? singleItemId : null,
         }));
         localStorage.setItem(`pending_snap_customer_${orderId}`, JSON.stringify(customerData));
+        localStorage.setItem(`pending_order_items_${orderId}`, JSON.stringify(compactOrderItems));
+        saveLastOrderForTracking({
+          orderId,
+          contact: form.phone || form.email,
+          total: quotedAmount,
+        });
       } catch {}
+
+      await syncExistingPushSubscription({
+        customerPhone: form.phone,
+        customerEmail: form.email,
+        customer: user,
+      }).catch(() => {});
 
       // Coupon redemption is recorded only when payment is confirmed successful
       window.location.assign(data.authorization_url);
@@ -872,15 +1219,42 @@ export default function Checkout() {
 
 
 
+  const totalItemCount = items.reduce((sum, i) => sum + Number(i.qty || 1), 0);
+
+  const handleBack = () => {
+    if (window.history.length > 1) {
+      navigate(-1);
+    } else {
+      navigate("/cart");
+    }
+  };
+
   if (items.length === 0 && !successData) {
     return (
-      <div style={{ minHeight: '60vh', display: 'flex', alignItems: 'center', justifyContent: 'center', textAlign: 'center' }}>
-        <div>
-          <div style={{ display: 'flex', justifyContent: 'center', marginBottom: 20 }}>
-            <ShoppingCart size={64} color="var(--text-muted)" />
+      <div className="fig67-checkout-page smh-sticky-parent bg-white min-h-dvh mx-[20px] pt-0 pb-[24px] px-0 flex flex-col font-[family-name:var(--font-body)]">
+        <div className="smh-sticky-header">
+          <div className="smh-sticky-header-inner flex items-center">
+            <button
+              type="button"
+              onClick={handleBack}
+              className="w-[40px] h-[40px] rounded-full bg-[#f5f5f4] inline-flex items-center justify-center border-0 cursor-pointer"
+              aria-label="Go back"
+            >
+              <img src="/figma-home/cat-back-arrow.svg" width="24" height="24" alt="" aria-hidden="true" />
+            </button>
           </div>
-          <h2 className="section-title">Cart is <span>Empty</span></h2>
-          <Link to="/shop" className="btn-primary" style={{ marginTop: 16 }}>Browse Menu →</Link>
+        </div>
+        <div className="flex-1 flex flex-col items-center justify-center text-center gap-3">
+          <ShoppingCart size={52} color="#a8a29e" />
+          <h2 className="font-[family-name:var(--font-heading)] font-bold text-[22px] text-[#1c1917] m-0">
+            Cart is <span>Empty</span>
+          </h2>
+          <Link
+            to="/menu"
+            className="mt-2 h-[48px] px-7 rounded-[8px] bg-[var(--ds-red-600)] text-white font-medium text-[15px] inline-flex items-center justify-center no-underline"
+          >
+            Browse Menu
+          </Link>
         </div>
       </div>
     );
@@ -888,750 +1262,638 @@ export default function Checkout() {
 
   return (
     <>
-    <div style={{ background: '#f5f5f7', minHeight: '100vh' }}>
+    <div className="fig67-checkout-page smh-sticky-parent bg-white min-h-dvh mx-[20px] pt-0 pb-[104px] px-0 flex flex-col gap-[16px] font-[family-name:var(--font-body)]">
+      {/* Sticky Header: Back Button + Checkout Title */}
+      <div className="smh-sticky-header">
+        <div className="smh-sticky-header-inner flex flex-col gap-[12px]">
+          <button
+            type="button"
+            onClick={handleBack}
+            className="w-[40px] h-[40px] rounded-full bg-[#f5f5f4] inline-flex items-center justify-center border-0 cursor-pointer shrink-0"
+            aria-label="Go back"
+          >
+            <img src="/figma-home/cat-back-arrow.svg" width="24" height="24" alt="" aria-hidden="true" />
+          </button>
 
-      {/* Breadcrumb */}
-      <div style={{ padding: '14px 16px', background: '#fff', borderBottom: '1px solid #e5e5e5' }}>
-        <div style={{ maxWidth: 720, margin: '0 auto', display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.8rem', color: '#888' }}>
-          <Link to="/" style={{ color: '#888', textDecoration: 'none' }}>Home</Link>
-          <span>›</span>
-          <Link to="/cart" style={{ color: '#888', textDecoration: 'none' }}>Cart</Link>
-          <span>›</span>
-          <span style={{ color: '#111', fontWeight: 700 }}>Checkout</span>
+          <h1 className="font-[family-name:var(--font-heading)] font-bold text-[22px] leading-[28px] tracking-[-0.03em] text-[#1c1917] m-0">
+            Checkout
+          </h1>
         </div>
       </div>
 
-      <div style={{ maxWidth: 720, margin: '0 auto', padding: 'clamp(12px, 4vw, 24px) clamp(10px, 3vw, 14px) 60px' }}>
+      {/* Single Prioritized Design System Notice */}
+      {unavailableItems.length > 0 ? (
+        <ToastNotification
+          type="error"
+          title={
+            unavailableItems.length === 1
+              ? `${unavailableItems[0].name} is currently unavailable`
+              : `${unavailableItems.length} items are currently unavailable`
+          }
+          message="Remove unavailable items using the trash icon below to place your order."
+        />
+      ) : hasPastCutoffItems ? (
+        <ToastNotification
+          type={cutoffRequiresResolution ? "warning" : "info"}
+          title={
+            hasSameDayItemsWithCutoff
+              ? `Mixed cart: ${pastCutoffItems.length === 1 ? pastCutoffItems[0].name : `${pastCutoffItems.length} items`} available tomorrow`
+              : pastCutoffItems.length === 1
+                ? `${pastCutoffItems[0].name} is available for tomorrow`
+                : `${pastCutoffItems.length} items are available for tomorrow`
+          }
+          message={
+            cutoffRequiresResolution
+              ? hasSameDayItemsWithCutoff
+                ? `Cutoff (${primaryCutoffLabel}) passed. Keeping ${
+                    pastCutoffItems.length === 1 ? 'this' : 'these'
+                  } schedules your entire mixed cart for tomorrow.`
+                : `Closed at ${primaryCutoffLabel}. Schedule for tomorrow or remove.`
+              : `Closed at ${primaryCutoffLabel}. Scheduled for ${scheduleDate}.`
+          }
+        />
+      ) : dispatchSurcharge.triggered && !isPickup ? (
+        <ToastNotification
+          type="info"
+          title={`Dedicated Dispatch (${dispatchSurcharge.appliedMultiplier}× Delivery Fee)`}
+          message={dispatchSurcharge.customerMessage}
+        />
+      ) : null}
 
-        {/* Header */}
-        <h1 style={{ fontWeight: 900, fontSize: '1.4rem', color: '#111', marginBottom: 16 }}>Complete Your Order</h1>
+      {/* Delivery / Store Pickup Segmented Pill */}
+      <div
+        className="w-full rounded-full bg-[#f9efef] p-[4px] flex items-center gap-[4px]"
+        role="tablist"
+        aria-label="Fulfillment method"
+      >
+        {[
+          ["delivery", "Delivery"],
+          ["pickup", "Store Pickup"],
+        ].map(([val, label]) => {
+          const active = deliveryType === val;
+          return (
+            <button
+              key={val}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => handleDeliveryTypeChange(val)}
+              className={`flex-1 h-[40px] rounded-full border-0 font-[family-name:var(--font-body)] text-[14px] font-medium tracking-[-0.02em] cursor-pointer transition-all duration-200 active:scale-[0.98] ${
+                active ? "bg-[var(--ds-red-600)] text-white shadow-[0_2px_8px_rgba(195,28,26,0.22)]" : "bg-transparent text-[#676767]"
+              }`}
+            >
+              {label}
+            </button>
+          );
+        })}
+      </div>
 
-        {/* Promo Progress Banner */}
-        <div style={{ marginBottom: 14 }}>
-          <PromoProgressBanner variant="full" />
-        </div>
-
-        {/* Policy Banner */}
-        <div style={{ marginBottom: 14, borderRadius: 14, overflow: 'hidden', border: '1.5px solid #fde68a', background: '#fffbeb' }}>
-          <div style={{ padding: '12px 16px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 7, marginBottom: 8 }}>
-              <ClipboardList size={16} color="#92400e" style={{ flexShrink: 0 }} />
-              <span style={{ fontWeight: 800, fontSize: '0.82rem', color: '#92400e' }}>Please Note Our Policy</span>
-            </div>
-            <ul style={{ margin: 0, paddingLeft: 16, display: 'flex', flexDirection: 'column', gap: 4 }}>
-              {['Orders are processed Mon–Sat 8am–6pm, Sun 10am–5pm.', 'Kindly provide accurate details and an active phone number.', 'We do not currently offer order customisation.'].map((p, i) => (
-                <li key={i} style={{ fontSize: '0.78rem', color: '#78350f', lineHeight: 1.5 }}>{p}</li>
-              ))}
-            </ul>
-            <a href="https://smokeyhutdelight.com/store-rules" target="_blank" rel="noopener noreferrer"
-              style={{ display: 'inline-flex', alignItems: 'center', gap: 4, marginTop: 10, fontSize: '0.76rem', fontWeight: 800, color: '#b45309', textDecoration: 'none', borderBottom: '1.5px solid #b45309', paddingBottom: 1 }}>
-              Read more →
-            </a>
-          </div>
-        </div>
-
-        {/* Unavailable items alert banner */}
-        {unavailableItems.length > 0 && (
-          <div style={{
-            marginBottom: 16,
-            borderRadius: 14,
-            border: '1.5px solid #f87171',
-            background: '#fef2f2',
-            padding: '14px 16px',
-            boxShadow: '0 2px 8px rgba(239, 68, 68, 0.08)'
-          }}>
-            <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-              <div style={{ display: 'flex', gap: 10, flex: 1, minWidth: 240 }}>
-                <AlertTriangle size={20} color="#b91c1c" style={{ flexShrink: 0, marginTop: 2 }} />
-                <div>
-                  <div style={{ fontWeight: 800, fontSize: '0.9rem', color: '#991b1b', marginBottom: 4 }}>
-                    Some items in your bag are no longer available
-                  </div>
-                  <div style={{ fontSize: '0.82rem', color: '#b91c1c', lineHeight: 1.4 }}>
-                    {unavailableItems.map(u => u.message).join(' · ')}
-                  </div>
+      {/* Cart Item Cards + Add another item (matching PNG) */}
+      <div className="flex flex-col gap-[10px]">
+        {items.map((item) => (
+          <div
+            key={item.id}
+            className="rounded-[8px] bg-[#fafaf9] p-[12px] flex items-center justify-between gap-2.5"
+          >
+            <div className="flex items-center gap-3 min-w-0 flex-1">
+              {item.image ? (
+                <img
+                  src={item.image}
+                  alt={item.name}
+                  className="w-[56px] h-[56px] rounded-[6px] object-cover shrink-0 bg-[#f5f5f4]"
+                />
+              ) : (
+                <div className="w-[56px] h-[56px] rounded-[6px] bg-[#f5f5f4] flex items-center justify-center shrink-0 text-[#a8a29e]">
+                  <Utensils size={18} />
                 </div>
-              </div>
-              <button
-                type="button"
-                onClick={handleRemoveUnavailableItems}
-                style={{
-                  background: '#b91c1c',
-                  color: '#fff',
-                  border: 'none',
-                  borderRadius: 8,
-                  padding: '8px 14px',
-                  fontSize: '0.8rem',
-                  fontWeight: 800,
-                  cursor: 'pointer',
-                  whiteSpace: 'nowrap',
-                  flexShrink: 0
-                }}
-              >
-                Remove unavailable items
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Order Items */}
-        <div style={{ background: '#fff', borderRadius: 16, overflow: 'hidden', boxShadow: '0 1px 4px rgba(0,0,0,0.06)', marginBottom: 14 }}>
-          <div style={{ padding: '14px 16px', borderBottom: '1px solid #f0f0f0', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ fontWeight: 800, fontSize: '0.78rem', textTransform: 'uppercase', letterSpacing: '0.07em', color: '#888' }}>Order Summary</span>
-            <span style={{ fontWeight: 800, fontSize: '0.78rem', color: '#c0201f' }}>{fmt(total)}</span>
-          </div>
-          {items.map((item, idx) => {
-            const isUnavailable = unavailableItems.some(u => String(u.id) === String(item.id));
-            return (
-              <div key={item.id} style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '14px 16px', borderBottom: (idx < items.length - 1 || promoRewardItem) ? '1px solid #f5f5f5' : 'none', background: isUnavailable ? '#fff5f5' : 'transparent' }}>
-                <div style={{ position: 'relative', flexShrink: 0 }}>
-                  <div style={{ width: 52, height: 52, borderRadius: 10, overflow: 'hidden', background: '#f5f5f7', border: isUnavailable ? '1px solid #fca5a5' : '1px solid #e5e5e5' }}>
-                    {item.image ? <img src={item.image} alt={item.name} style={{ width: '100%', height: '100%', objectFit: 'cover' }} /> : <div style={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center' }}><Utensils size={20} color="#ccc" /></div>}
-                  </div>
-                  <span style={{ position: 'absolute', top: -6, right: -6, background: '#c0201f', color: '#fff', borderRadius: '50%', width: 18, height: 18, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.6rem', fontWeight: 900 }}>{item.qty}</span>
-                </div>
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <div style={{ fontWeight: 700, fontSize: '0.88rem', color: isUnavailable ? '#991b1b' : '#111', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.name}</div>
-                    {Boolean(item.preorder_enabled || item.is_preorder) && (
-                      <span style={{ background: '#b45309', color: '#fff', fontSize: '0.62rem', fontWeight: 800, padding: '1px 6px', borderRadius: 4, textTransform: 'uppercase' }}>
-                        Pre-Order
-                      </span>
-                    )}
-                  </div>
-                  {Boolean(item.preorder_enabled || item.is_preorder) && item.preorder_release_date && (
-                    <div style={{ fontSize: '0.73rem', color: '#b45309', fontWeight: 700, marginTop: 2 }}>
-                      Available from {formatReleaseDate(item.preorder_release_date)}
-                    </div>
-                  )}
-                  {isUnavailable ? (
-                    <div style={{ display: 'inline-block', background: '#fee2e2', color: '#b91c1c', fontSize: '0.7rem', fontWeight: 800, padding: '2px 6px', borderRadius: 4, marginTop: 2 }}>
-                      No longer available (Out of stock)
-                    </div>
-                  ) : (
-                    <div style={{ fontSize: '0.78rem', color: '#888', marginTop: 2 }}>{fmt(item.price)} each</div>
-                  )}
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
-                  <div style={{ fontWeight: 800, fontSize: '0.9rem', color: isUnavailable ? '#991b1b' : '#111' }}>{fmt(item.price * item.qty)}</div>
-                  {isUnavailable && (
-                    <button
-                      type="button"
-                      onClick={() => removeItem(item.id)}
-                      title="Remove item"
-                      style={{ background: 'none', border: 'none', color: '#b91c1c', cursor: 'pointer', padding: 4 }}
-                    >
-                      <X size={16} />
-                    </button>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-
-          {/* Render Unlocked Free Promo Reward Item */}
-          {promoRewardItem && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '14px 16px', background: 'rgba(34, 197, 94, 0.05)', borderTop: '1px dashed rgba(34, 197, 94, 0.3)' }}>
-              <div style={{ position: 'relative', flexShrink: 0 }}>
-                <div style={{ width: 52, height: 52, borderRadius: 10, overflow: 'hidden', background: '#dcfce7', border: '1px solid #bbf7d0', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                  <Gift size={24} color="#16a34a" />
-                </div>
-                <span style={{ position: 'absolute', top: -6, right: -6, background: '#16a34a', color: '#fff', borderRadius: '50%', width: 18, height: 18, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.6rem', fontWeight: 900 }}>
-                  {promoRewardItem.qty}
+              )}
+              <div className="flex flex-col gap-1 min-w-0">
+                <span className="text-[13px] font-medium leading-[1.25] tracking-[-0.02em] text-[#57534e] line-clamp-2">
+                  {item.name}
+                </span>
+                <span className="text-[13px] font-semibold tracking-[-0.02em] text-[#1c1917]">
+                  {fmt(item.price)} <span className="font-normal text-[#78716c]">/ {item.unit || "Pcs"}</span>
                 </span>
               </div>
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                  <span style={{ fontWeight: 800, fontSize: '0.88rem', color: '#15803d' }}>{promoRewardItem.name}</span>
-                  <span style={{ background: '#16a34a', color: '#fff', fontSize: '0.62rem', fontWeight: 900, padding: '1px 5px', borderRadius: 4 }}>FREE GIFT</span>
-                </div>
-                <div style={{ fontSize: '0.75rem', color: '#166534', marginTop: 2 }}>Daily promotion reward (₦0)</div>
-              </div>
-              <div style={{ fontWeight: 900, fontSize: '0.9rem', color: '#16a34a', flexShrink: 0 }}>
-                ₦0
-              </div>
             </div>
-          )}
-          {cartPreorders.isMixedCart && (
-            <div style={{ padding: '12px 16px', background: '#fffbeb', borderTop: '1px solid #fde68a', fontSize: '0.78rem', color: '#78350f', fontWeight: 600, lineHeight: 1.45 }}>
-              <strong>Mixed Cart Fulfilment Notice:</strong> Your bag contains both pre-order and regular menu items. All items in this order will be prepared and delivered together on or after <strong>{cartPreorders.formattedLatestReleaseDate || cartPreorders.latestReleaseDate}</strong>.
-            </div>
-          )}
-        </div>
 
-        {/* Delivery Section */}
-        <div style={{ background: '#fff', borderRadius: 16, overflow: 'visible', boxShadow: '0 1px 4px rgba(0,0,0,0.06)', marginBottom: 14, position: 'relative', zIndex: 30 }}>
-          <div style={{ padding: '14px 16px', borderBottom: '1px solid #f0f0f0' }}>
-            <span style={{ fontWeight: 800, fontSize: '0.78rem', textTransform: 'uppercase', letterSpacing: '0.07em', color: '#888' }}>Delivery</span>
-          </div>
-          <div style={{ padding: '14px 16px' }}>
-            {/* Toggle */}
-            <div style={{ display: 'flex', background: '#f5f5f7', borderRadius: 12, padding: 4, marginBottom: 16, gap: 4 }}>
-              {[['delivery', 'Delivery', Truck], ['pickup', 'Store Pickup', Store]].map(([val, label, Icon]) => (
-                <button key={val} onClick={() => handleDeliveryTypeChange(val)}
-                  style={{ flex: 1, padding: '9px 12px', borderRadius: 9, background: deliveryType === val ? '#fff' : 'transparent', border: 'none', boxShadow: deliveryType === val ? '0 1px 6px rgba(0,0,0,0.12)' : 'none', color: deliveryType === val ? '#111' : '#888', fontWeight: 700, fontSize: '0.83rem', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6, transition: 'all 0.18s' }}>
-                  <Icon size={14} />{label}
+            <div className="flex items-center gap-2 shrink-0">
+              <div className="h-[32px] rounded-full bg-[#f5f5f4] px-2 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => updateQty?.(item.id, item.qty - 1)}
+                  aria-label={`Decrease ${item.name}`}
+                  className="w-5 h-5 border-0 bg-transparent inline-flex items-center justify-center text-[#1c1917] cursor-pointer"
+                >
+                  <Minus size={12} strokeWidth={2.2} />
                 </button>
-              ))}
-            </div>
-
-            {deliveryType === 'delivery' && dispatchSurcharge.triggered && (
-              <div style={{ marginBottom: 12, padding: '12px 14px', background: '#fef2f2', border: '1.5px solid #fca5a5', borderRadius: 12, display: 'flex', gap: 10, alignItems: 'flex-start' }}>
-                <Truck size={18} color="#b91c1c" style={{ flexShrink: 0, marginTop: 2 }} />
-                <div style={{ fontSize: '0.8rem', color: '#991b1b', lineHeight: 1.45 }}>
-                  <div style={{ fontWeight: 800, marginBottom: 3 }}>
-                    Dedicated Dispatch Required ({dispatchSurcharge.appliedMultiplier}× Delivery Fee)
-                  </div>
-                  <div>{dispatchSurcharge.customerMessage}</div>
-                  {selectedMatch && baseZoneFee > 0 && (
-                    <div style={{ marginTop: 6, fontWeight: 800, color: '#7f1d1d' }}>
-                      Standard Zone Fee: {fmt(baseZoneFee)} → Dedicated Dispatch ({dispatchSurcharge.appliedMultiplier}×): {fmt(deliveryFee)}
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {deliveryType === 'delivery' ? (
-              <>
-                <div style={{ position: 'relative', marginBottom: 10 }}>
-                  <Search size={15} style={{ position: 'absolute', left: 13, top: '50%', transform: 'translateY(-50%)', color: '#aaa', pointerEvents: 'none' }} />
-                  <input ref={inputRef} value={locationQuery}
-                    onChange={e => { setLocationQuery(e.target.value); setSelectedMatch(null); }}
-                    onFocus={() => suggestions.length > 0 && setShowSuggestions(true)}
-                    onBlur={() => setTimeout(() => setShowSuggestions(false), 150)}
-                    placeholder="Type your area, e.g. Lekki, Ikeja..." autoComplete="off"
-                    style={{ width: '100%', padding: '12px 14px 12px 38px', borderRadius: 10, border: `1.5px solid ${selectedMatch ? '#c0201f' : '#e5e5e5'}`, background: '#fafafa', fontSize: '0.9rem', outline: 'none', boxSizing: 'border-box', color: '#111' }} />
-                  {showSuggestions && suggestions.length > 0 && (
-                    <div style={{ position: 'absolute', top: 'calc(100% + 4px)', left: 0, right: 0, background: '#fff', border: '1px solid #e5e5e5', borderRadius: 12, boxShadow: '0 8px 24px rgba(0,0,0,0.1)', zIndex: 100, maxHeight: 200, overflowY: 'auto' }}>
-                      {suggestions.map((m, i) => (
-                        <div key={i} onMouseDown={() => handleSelectSuggestion(m)}
-                          style={{ padding: '11px 14px', cursor: 'pointer', fontSize: '0.85rem', borderBottom: '1px solid #f5f5f5', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                          <div><div style={{ fontWeight: 700, color: '#111' }}>{m.area ? m.area.name : m.zone.name}</div><div style={{ fontSize: '0.75rem', color: '#888' }}>{m.zone.name}</div></div>
-                          {(() => {
-                            if (dispatchSurcharge.triggered) {
-                              const surcharged = evaluateDispatchCapacitySurcharge(items, m.zone.price, 'delivery').finalFee;
-                              return (
-                                <span style={{ fontWeight: 800, fontSize: '0.82rem', color: '#b91c1c' }}>
-                                  {fmt(surcharged)} ({dispatchSurcharge.appliedMultiplier}×)
-                                </span>
-                              );
-                            }
-                            const pf = getPromoDeliveryFee(deliveryPromo, items, m.area?.name || '', m.zone.price);
-                            if (pf === null || allFreeShipping) return <span style={{ color: '#c0201f', fontWeight: 800, fontSize: '0.82rem' }}>{fmt(m.zone.price)}</span>;
-                            return (
-                              <span style={{ fontWeight: 800, fontSize: '0.82rem' }}>
-                                <s style={{ color: '#aaa', fontWeight: 600, marginRight: 6 }}>{fmt(m.zone.price)}</s>
-                                <span style={{ color: '#16a34a' }}>{pf === 0 ? 'Free' : fmt(pf)}</span>
-                              </span>
-                            );
-                          })()}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-                {selectedMatch && (
-                  <div style={{ marginBottom: 10 }}>
-                    <div style={{ padding: '10px 14px', background: 'rgba(192,32,31,0.05)', border: '1.5px solid rgba(192,32,31,0.2)', borderRadius: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                        <CheckCircle size={15} color="#c0201f" />
-                        <span style={{ fontWeight: 700, fontSize: '0.85rem', color: '#111' }}>{selectedMatch.area ? selectedMatch.area.name : selectedMatch.zone?.name}</span>
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                        {dispatchSurcharge.triggered && (
-                          <span style={{ fontSize: '0.65rem', fontWeight: 800, color: '#991b1b', background: '#fee2e2', border: '1px solid #fca5a5', borderRadius: 6, padding: '2px 6px', textTransform: 'uppercase' }}>
-                            {dispatchSurcharge.appliedMultiplier}× Dedicated Dispatch
-                          </span>
-                        )}
-                        {promoApplied && (
-                          <>
-                            <span style={{ fontSize: '0.65rem', fontWeight: 800, color: '#16a34a', background: '#f0fdf4', border: '1px solid #86efac', borderRadius: 6, padding: '2px 6px', textTransform: 'uppercase', letterSpacing: '0.04em' }}>Promo</span>
-                            <s style={{ color: '#aaa', fontWeight: 600, fontSize: '0.8rem' }}>{fmt(selectedMatch.zone.price)}</s>
-                          </>
-                        )}
-                        <span style={{ fontWeight: 800, fontSize: '0.85rem', color: promoApplied ? '#16a34a' : '#c0201f' }}>{deliveryFee === 0 ? 'Free' : fmt(deliveryFee)}</span>
-                        <button onClick={() => { setSelectedMatch(null); setLocationQuery(''); inputRef.current?.focus(); }} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#888', fontSize: '0.78rem', fontWeight: 700 }}>Change</button>
-                      </div>
-                    </div>
-                    {/* Zone note/alias banner — shown when admin has added notes to this area */}
-                    {selectedMatch.area?.aliases?.length > 0 && (
-                      <div style={{ marginTop: 8, padding: '10px 13px', background: '#fffbeb', border: '1.5px solid #fde68a', borderRadius: 10, display: 'flex', gap: 8, alignItems: 'flex-start' }}>
-                        <MapPin size={16} color="#c0201f" style={{ flexShrink: 0, marginTop: 2 }} />
-                        <div>
-                          <div style={{ fontWeight: 800, fontSize: '0.72rem', color: '#92400e', textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: 3 }}>Delivery Notice</div>
-                          {selectedMatch.area.aliases.map((note, i) => (
-                            <p key={i} style={{ fontSize: '0.8rem', color: '#78350f', lineHeight: 1.5, margin: 0, marginTop: i > 0 ? 4 : 0 }}>{note}</p>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-                <input value={form.address} onChange={set('address')} onBlur={() => handleContactBlur('address')} placeholder="Street address *"
-                  style={{ width: '100%', padding: '12px 14px', borderRadius: 10, border: `1.5px solid ${touched.address && !form.address.trim() ? '#ef4444' : '#e5e5e5'}`, background: '#fafafa', fontSize: '0.9rem', outline: 'none', boxSizing: 'border-box', marginBottom: 10, color: '#111' }} />
-                <input value={form.city} onChange={set('city')} onBlur={() => handleContactBlur('city')} placeholder="City *"
-                  style={{ width: '100%', padding: '12px 14px', borderRadius: 10, border: `1.5px solid ${touched.city && !form.city.trim() ? '#ef4444' : '#e5e5e5'}`, background: '#fafafa', fontSize: '0.9rem', outline: 'none', boxSizing: 'border-box', color: '#111' }} />
-              </>
-            ) : (
-              stores.length > 0 && stores.map(s => (
-                <button key={s.id} onClick={() => setSelectedStoreId(s.id)}
-                  style={{ width: '100%', textAlign: 'left', padding: '14px 16px', borderRadius: 12, marginBottom: 10, border: `2px solid ${selectedStoreId === s.id ? '#c0201f' : '#e5e5e5'}`, background: selectedStoreId === s.id ? 'rgba(192,32,31,0.04)' : '#fafafa', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <div><div style={{ fontWeight: 800, fontSize: '0.9rem', color: '#111' }}>{s.name}</div><div style={{ fontSize: '0.78rem', color: '#888', marginTop: 3 }}>{s.address}</div></div>
-                  {selectedStoreId === s.id && <CheckCircle size={18} color="#c0201f" />}
+                <span className="text-[13px] font-semibold text-[#1c1917] min-w-[12px] text-center">
+                  {item.qty}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => updateQty?.(item.id, item.qty + 1)}
+                  aria-label={`Increase ${item.name}`}
+                  className="w-5 h-5 border-0 bg-transparent inline-flex items-center justify-center text-[#1c1917] cursor-pointer"
+                >
+                  <Plus size={12} strokeWidth={2.2} />
                 </button>
-              ))
-            )}
-
-            {/* Schedule Delivery Toggle Switch */}
-            <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid #f0f0f0', position: 'relative' }}>
-              {cartPreorders.hasPreorder && (
-                <div style={{ marginBottom: 10, padding: '10px 12px', background: '#fffbeb', border: '1.5px solid #fde68a', borderRadius: 10, fontSize: '0.78rem', color: '#78350f', lineHeight: 1.45 }}>
-                  <div style={{ fontWeight: 800, marginBottom: 2 }}>
-                    Pre-Order Release Date: {cartPreorders.formattedLatestReleaseDate || cartPreorders.latestReleaseDate}
-                  </div>
-                  {cartPreorders.effectiveSchedulingMode === 'schedule_at_checkout' ? (
-                    <div>Choose your delivery date below (from {cartPreorders.formattedLatestReleaseDate || cartPreorders.latestReleaseDate} onwards).</div>
-                  ) : (
-                    <div>
-                      Pick your delivery date below, or we'll confirm your delivery date with you once released.
-                    </div>
-                  )}
-                </div>
-              )}
-              <div
-                onClick={() => {
-                  if (cartPreorders.hasPreorder && cartPreorders.effectiveSchedulingMode === 'schedule_at_checkout') {
-                    setIsScheduled(true);
-                    setIsCalendarOpen(prev => !prev);
-                    return;
-                  }
-                  const next = !isScheduled;
-                  setIsScheduled(next);
-                  if (next) {
-                    const defaultDate = earliestAllowedScheduleDate;
-                    if (!scheduleDate || scheduleDate < defaultDate) {
-                      setScheduleDate(defaultDate);
-                      setTempScheduleDate(defaultDate);
-                    } else {
-                      setTempScheduleDate(scheduleDate);
-                    }
-                    setIsCalendarOpen(true);
-                  } else {
-                    setIsCalendarOpen(false);
-                  }
-                }}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  cursor: 'pointer',
-                  padding: '4px 0',
-                  userSelect: 'none'
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                  <div style={{
-                    width: 34,
-                    height: 34,
-                    borderRadius: 10,
-                    background: isScheduled ? 'rgba(192,32,31,0.08)' : '#f5f5f7',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    transition: 'all 0.2s ease'
-                  }}>
-                    <Calendar size={17} color={isScheduled ? '#c0201f' : '#666'} />
-                  </div>
-                  <div>
-                    <div style={{ fontWeight: 700, fontSize: '0.88rem', color: '#111' }}>
-                      {cartPreorders.hasPreorder
-                        ? (cartPreorders.effectiveSchedulingMode === 'schedule_at_checkout'
-                            ? `Select Pre-Order ${isPickup ? 'Pickup' : 'Delivery'} Date (Required)`
-                            : `Select Pre-Order ${isPickup ? 'Pickup' : 'Delivery'} Date Now (Optional)`)
-                        : `Schedule ${isPickup ? 'pickup' : 'delivery'} for later`}
-                    </div>
-                    <div style={{ fontSize: '0.74rem', color: '#777', marginTop: 1 }}>
-                      {cartPreorders.hasPreorder
-                        ? (isScheduled
-                            ? `Scheduled on or after ${cartPreorders.formattedLatestReleaseDate || cartPreorders.latestReleaseDate}`
-                            : `Default: select delivery date on or after ${cartPreorders.formattedLatestReleaseDate || cartPreorders.latestReleaseDate}`)
-                        : (isScheduled ? 'Order will be delivered on selected date' : 'Default: delivered today / as normal')}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Toggle Switch */}
-                <div style={{
-                  position: 'relative',
-                  width: 44,
-                  height: 24,
-                  borderRadius: 12,
-                  background: isScheduled ? '#c0201f' : '#e5e5e5',
-                  transition: 'background 0.2s ease',
-                  flexShrink: 0
-                }}>
-                  <div style={{
-                    position: 'absolute',
-                    top: 2,
-                    left: isScheduled ? 22 : 2,
-                    width: 20,
-                    height: 20,
-                    borderRadius: 10,
-                    background: '#fff',
-                    boxShadow: '0 1px 3px rgba(0,0,0,0.2)',
-                    transition: 'left 0.2s ease'
-                  }} />
-                </div>
               </div>
-
-              {isScheduled && (
-                <div style={{ marginTop: 12, position: 'relative' }}>
-                  {/* Selected Date Summary / Trigger Pill */}
-                  <div
-                    onClick={() => {
-                      setIsCalendarOpen(prev => !prev);
-                    }}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      padding: '10px 14px',
-                      background: '#fff',
-                      border: '1.5px solid #e5e5e5',
-                      borderRadius: 10,
-                      cursor: 'pointer',
-                      transition: 'border-color 0.2s'
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                      <Calendar size={16} color="#c0201f" />
-                      <div>
-                        <div style={{ fontSize: '0.72rem', color: '#777', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                          Delivery Date
-                        </div>
-                        <div style={{ fontSize: '0.88rem', fontWeight: 700, color: '#111' }}>
-                          {scheduleDate ? (
-                            new Date(`${scheduleDate}T00:00:00`).toLocaleDateString('en-GB', {
-                              weekday: 'short',
-                              day: 'numeric',
-                              month: 'short',
-                              year: 'numeric'
-                            })
-                          ) : (
-                            <span style={{ color: '#999' }}>Choose a date</span>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setIsCalendarOpen(prev => !prev);
-                      }}
-                      style={{
-                        padding: '6px 12px',
-                        background: 'rgba(192,32,31,0.08)',
-                        color: '#c0201f',
-                        border: 'none',
-                        borderRadius: 8,
-                        fontSize: '0.78rem',
-                        fontWeight: 700,
-                        cursor: 'pointer'
-                      }}
-                    >
-                      {isCalendarOpen ? 'Close' : 'Change Date'}
-                    </button>
-                  </div>
-
-                  {/* Pop Modal without Overlay matching DashCalendar Design Reference */}
-                  {isCalendarOpen && (
-                    <div
-                      ref={calendarModalRef}
-                      style={{
-                        position: 'absolute',
-                        top: 'calc(100% + 8px)',
-                        left: 0,
-                        zIndex: 40,
-                        animation: 'fadeIn 0.15s ease-out'
-                      }}
-                    >
-                      <StorefrontCalendar
-                        value={scheduleDate}
-                        onChange={(d) => setScheduleDate(d)}
-                        onClose={() => setIsCalendarOpen(false)}
-                        minDate={earliestAllowedScheduleDate}
-                      />
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-
-        {/* Contact Info */}
-        <div style={{ background: '#fff', borderRadius: 16, overflow: 'hidden', boxShadow: '0 1px 4px rgba(0,0,0,0.06)', marginBottom: 14 }}>
-          <div style={{ padding: '14px 16px', borderBottom: '1px solid #f0f0f0' }}>
-            <span style={{ fontWeight: 800, fontSize: '0.78rem', textTransform: 'uppercase', letterSpacing: '0.07em', color: '#888' }}>Contact Information</span>
-          </div>
-          <div style={{ padding: '14px 16px', display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-              <input value={form.firstName} onChange={set('firstName')} onBlur={() => handleContactBlur('firstName')} placeholder="First name *"
-                style={{ flex: '1 1 140px', minWidth: 0, padding: '12px 14px', borderRadius: 10, border: `1.5px solid ${touched.firstName && !form.firstName.trim() ? '#ef4444' : '#e5e5e5'}`, background: '#fafafa', fontSize: '0.9rem', outline: 'none', color: '#111', boxSizing: 'border-box' }} />
-              <input value={form.lastName} onChange={set('lastName')} onBlur={() => handleContactBlur('lastName')} placeholder="Last name *"
-                style={{ flex: '1 1 140px', minWidth: 0, padding: '12px 14px', borderRadius: 10, border: `1.5px solid ${touched.lastName && !form.lastName.trim() ? '#ef4444' : '#e5e5e5'}`, background: '#fafafa', fontSize: '0.9rem', outline: 'none', color: '#111', boxSizing: 'border-box' }} />
-            </div>
-            {(() => {
-              const phoneInvalid = touched.phone && (!form.phone.trim() || !/^\d{11}$/.test(form.phone.trim()));
-              return (
-                <div>
-                  <input
-                    value={form.phone}
-                    onChange={set('phone')}
-                    onBlur={() => handleContactBlur('phone')}
-                    placeholder="Phone number (11 digits) *"
-                    type="tel"
-                    style={{
-                      width: '100%', padding: '12px 14px', borderRadius: 10,
-                      border: `1.5px solid ${phoneInvalid ? '#dc2626' : '#e5e5e5'}`,
-                      background: phoneInvalid ? '#fff5f5' : '#fafafa',
-                      fontSize: '0.9rem', outline: 'none', boxSizing: 'border-box', color: '#111'
-                    }}
-                  />
-                  {phoneInvalid && (
-                    <span style={{ color: '#dc2626', fontSize: '0.78rem', marginTop: 4, display: 'block', fontWeight: 600 }}>
-                      Please enter a valid 11-digit phone number.
-                    </span>
-                  )}
-                </div>
-              );
-            })()}
-            {(() => {
-              const emailVal = validateEmail(form.email);
-              const emailInvalid = touched.email && (!form.email.trim() || !emailVal.isValid);
-              return (
-                <div>
-                  <input
-                    value={form.email}
-                    onChange={set('email')}
-                    onBlur={() => handleContactBlur('email')}
-                    placeholder="Email address *"
-                    type="email"
-                    style={{
-                      width: '100%', padding: '12px 14px', borderRadius: 10,
-                      border: `1.5px solid ${emailInvalid ? '#dc2626' : '#e5e5e5'}`,
-                      background: emailInvalid ? '#fff5f5' : '#fafafa',
-                      fontSize: '0.9rem', outline: 'none', boxSizing: 'border-box', color: '#111'
-                    }}
-                  />
-                  {emailInvalid && (
-                    <span style={{ color: '#dc2626', fontSize: '0.78rem', marginTop: 4, display: 'block', fontWeight: 600 }}>
-                      {emailVal.error || 'Please enter a valid email address.'}
-                    </span>
-                  )}
-                  {emailVal.suggestion && (
-                    <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.78rem', color: '#92400e', background: '#fffbeb', padding: '6px 10px', borderRadius: 8, border: '1px solid #fde68a' }}>
-                      <Lightbulb size={14} color="#d97706" style={{ flexShrink: 0 }} />
-                      <span>Did you mean <strong>{emailVal.suggestion}</strong>?</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setForm(f => ({ ...f, email: emailVal.suggestion }));
-                          captureContact({ email: emailVal.suggestion });
-                        }}
-                        style={{ marginLeft: 'auto', background: '#d97706', color: '#fff', border: 'none', borderRadius: 6, padding: '2px 8px', fontSize: '0.74rem', fontWeight: 700, cursor: 'pointer' }}
-                      >
-                        Fix
-                      </button>
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
-            <textarea value={form.notes} onChange={set('notes')} placeholder="Order notes (optional)" rows={2}
-              style={{ width: '100%', padding: '12px 14px', borderRadius: 10, border: '1.5px solid #e5e5e5', background: '#fafafa', fontSize: '0.9rem', outline: 'none', resize: 'none', boxSizing: 'border-box', fontFamily: 'inherit', color: '#111' }} />
-          </div>
-        </div>
-
-        {/* Coupon */}
-        <div style={{ background: '#fff', borderRadius: 16, overflow: 'hidden', boxShadow: '0 1px 4px rgba(0,0,0,0.06)', marginBottom: 14 }}>
-          <div style={{ padding: '14px 16px', borderBottom: '1px solid #f0f0f0', display: 'flex', alignItems: 'center', gap: 6 }}>
-            <Tag size={14} color="#888" />
-            <span style={{ fontWeight: 800, fontSize: '0.78rem', textTransform: 'uppercase', letterSpacing: '0.07em', color: '#888' }}>Discount Code</span>
-          </div>
-          <div style={{ padding: '14px 16px' }}>
-            {appliedCoupon ? (
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '12px 14px', background: '#f0fdf4', border: '1.5px solid #86efac', borderRadius: 10 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <Tag size={15} color="#16a34a" />
-                  <span style={{ fontWeight: 800, fontSize: '0.9rem', color: '#16a34a' }}>{appliedCoupon.code}</span>
-                  <span style={{ fontSize: '0.82rem', color: '#555' }}>
-                    {appliedCoupon.type === 'free_guinea_fowl' ? '1 Free Guinea Fowl' : `−${fmt(couponDiscount)}`}
-                  </span>
-                </div>
-                <button onClick={removeCoupon} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#888', display: 'flex', padding: 2 }}><X size={16} /></button>
-              </div>
-            ) : (
-              <>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <input value={couponCode} onChange={e => { setCouponCode(e.target.value.toUpperCase()); setCouponError(''); }} onKeyDown={e => e.key === 'Enter' && applyCoupon()} placeholder="Discount code"
-                    style={{ flex: 1, padding: '12px 14px', borderRadius: 10, border: `1.5px solid ${couponError ? '#ef4444' : '#e5e5e5'}`, background: '#fafafa', fontSize: '0.9rem', outline: 'none', color: '#111' }} />
-                  <button onClick={applyCoupon} disabled={couponLoading || !couponCode.trim()}
-                    style={{ padding: '12px 18px', borderRadius: 10, background: '#111', color: '#fff', border: 'none', fontWeight: 800, fontSize: '0.88rem', cursor: 'pointer', flexShrink: 0, opacity: couponLoading || !couponCode.trim() ? 0.4 : 1 }}>
-                    {couponLoading ? <Loader2 size={16} className="spin" /> : 'Apply'}
-                  </button>
-                </div>
-                {couponError && <div style={{ color: '#ef4444', fontSize: '0.8rem', marginTop: 6 }}>{couponError}</div>}
-              </>
-            )}
-          </div>
-        </div>
-
-
-        {/* Price Summary */}
-        <div style={{ background: '#fff', borderRadius: 16, overflow: 'hidden', boxShadow: '0 1px 4px rgba(0,0,0,0.06)', marginBottom: 14 }}>
-          <div style={{ padding: '14px 16px', borderBottom: '1px solid #f0f0f0' }}>
-            <span style={{ fontWeight: 800, fontSize: '0.78rem', textTransform: 'uppercase', letterSpacing: '0.07em', color: '#888' }}>Price Summary</span>
-          </div>
-          <div style={{ padding: '14px 16px' }}>
-            {[
-              ['Subtotal', fmt(total)],
-              promoRewardItem && !promoRewardItem.is_free_delivery ? [`Promo Gift (${promoRewardItem.name})`, 'FREE (₦0)'] : null,
-              promoRewardItem?.is_free_delivery && !dispatchSurcharge.triggered ? [`Promo (${promoRewardItem.name})`, 'FREE'] : null,
-              appliedCoupon ? (appliedCoupon.type === 'free_guinea_fowl' ? [`Promo (${appliedCoupon.code})`, '1 Free Guinea Fowl'] : (couponDiscount > 0 ? [`Discount (${appliedCoupon.code})`, `−${fmt(couponDiscount)}`] : null)) : null,
-              !isPickup && dispatchSurcharge.triggered && deliveryFee > 0
-                ? [`Dedicated Dispatch Fee (${dispatchSurcharge.appliedMultiplier}× Zone Fee ${fmt(baseZoneFee)})`, fmt(deliveryFee)]
-                : (!isPickup && (promoApplied || promoFreeDelivery)
-                    ? ['Delivery Promo', deliveryFee === 0 ? 'Free' : fmt(deliveryFee)]
-                    : (!isPickup && deliveryFee > 0 ? ['Delivery Fee', fmt(deliveryFee)] : null)),
-              ['VAT', fmt(VAT)],
-            ].filter(Boolean).map(([label, value]) => (
-              <div key={label} style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6, fontSize: '0.85rem' }}>
-                <span style={{ color: '#888' }}>{label}</span>
-                <span style={{ fontWeight: 600, color: label.includes('Promo') || label.includes('FREE') ? '#16a34a' : label.includes('Dedicated Dispatch') ? '#b91c1c' : '#111' }}>{value}</span>
-              </div>
-            ))}
-            <div style={{ height: 1, background: '#f0f0f0', margin: '10px 0' }} />
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span style={{ fontWeight: 900, fontSize: '1rem', color: '#c0201f' }}>Pay now</span>
-              <span style={{ fontWeight: 900, fontSize: '1.1rem', color: '#c0201f' }}>{fmt(amountToPayNow)}</span>
-            </div>
-          </div>
-        </div>
-
-        {/* Payment method selector — only shown if manual transfer is re-enabled */}
-        {MANUAL_TRANSFER_ENABLED && paystackEnabled && (
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 14 }}>
-            {[
-              ['paystack', 'Pay with Card / USSD', 'Instant confirmation via Paystack'],
-              ['transfer', 'Manual Bank Transfer', 'Transfer to our Moniepoint account'],
-            ].map(([key, title, sub]) => (
               <button
-                key={key}
                 type="button"
-                onClick={() => setPayMethod(key)}
-                style={{
-                  textAlign: 'left', padding: '12px 14px', borderRadius: 12, cursor: 'pointer',
-                  border: `2px solid ${activeMethod === key ? '#c0201f' : '#e5e5e5'}`,
-                  background: activeMethod === key ? '#fef2f2' : '#fff',
-                }}
+                onClick={() => removeItem?.(item.id)}
+                aria-label={`Remove ${item.name}`}
+                className="w-[32px] h-[32px] rounded-full border-0 bg-[#fff1f2] text-[var(--ds-red-600)] inline-flex items-center justify-center cursor-pointer"
               >
-                <div style={{ fontWeight: 800, fontSize: '0.85rem', color: '#111' }}>{title}</div>
-                <div style={{ fontSize: '0.72rem', color: '#888', marginTop: 2 }}>{sub}</div>
+                <Trash2 size={14} strokeWidth={1.9} />
               </button>
-            ))}
-          </div>
-        )}
-
-        {/* Bank Transfer Payment — hidden while MANUAL_TRANSFER_ENABLED is false */}
-        {MANUAL_TRANSFER_ENABLED && activeMethod === 'transfer' && (
-        <div style={{ background: '#fff', borderRadius: 16, overflow: 'hidden', boxShadow: '0 1px 4px rgba(0,0,0,0.06)', marginBottom: 14, border: '1.5px solid rgba(192,32,31,0.12)' }}>
-          <div style={{ padding: '14px 16px', borderBottom: '1px solid #f0f0f0', display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Banknote size={16} color="#c0201f" />
-            <span style={{ fontWeight: 800, fontSize: '0.9rem', color: '#111' }}>Bank Transfer</span>
-          </div>
-          <div style={{ padding: '14px 16px' }}>
-              <div style={{ padding: '14px', background: '#f9f9f9', borderRadius: 12, marginBottom: 14, border: '1px solid #e5e5e5' }}>
-                <div style={{ fontSize: '0.85rem', marginBottom: 4 }}>
-                  <span style={{ color: '#888' }}>Bank: </span><strong>Moniepoint</strong>
-                </div>
-                <div style={{ fontSize: '0.85rem', marginBottom: 10 }}>
-                  <span style={{ color: '#888' }}>Account Name: </span><strong>Smokeyhut Delight</strong>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <span style={{ fontWeight: 900, fontSize: '1.4rem', letterSpacing: '0.04em', color: '#111' }}>5655718527</span>
-                  <button
-                    onClick={() => { navigator.clipboard.writeText('5655718527'); showToast('Copied!', 'Account number copied', 'success'); }}
-                    style={{ background: '#efefef', border: 'none', cursor: 'pointer', color: '#555', padding: '6px 12px', borderRadius: 8, fontSize: '0.75rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: 4 }}
-                  ><Copy size={13} /> Copy</button>
-                </div>
-              </div>
-
-
-            <div style={{ marginBottom: 14 }}>
-              <label style={{ display: 'block', fontWeight: 700, fontSize: '0.82rem', color: '#111', marginBottom: 6 }}>
-                Name on Transfer Receipt <span style={{ color: '#ef4444' }}>*</span>
-              </label>
-              <input
-                value={transferName}
-                onChange={e => setTransferName(e.target.value)}
-                onBlur={() => setTransferNameTouched(true)}
-                placeholder="Enter the exact name on your bank transfer"
-                style={{ width: '100%', padding: '12px 14px', borderRadius: 10, border: `1.5px solid ${transferNameTouched && !transferName.trim() ? '#ef4444' : '#e5e5e5'}`, background: '#fafafa', fontSize: '0.9rem', outline: 'none', boxSizing: 'border-box', color: '#111' }}
-              />
-              <div style={{ fontSize: '0.75rem', color: '#888', marginTop: 4 }}>This helps us match your payment to your order</div>
             </div>
-
-            <label style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer', padding: '12px 14px', background: transferConfirmed ? '#f0fdf4' : '#fafafa', border: `1.5px solid ${transferConfirmed ? '#86efac' : '#e5e5e5'}`, borderRadius: 10, transition: 'background 0.2s, border-color 0.2s' }}>
-              <input
-                type="checkbox"
-                checked={transferConfirmed}
-                onChange={e => setTransferConfirmed(e.target.checked)}
-                style={{ width: 18, height: 18, cursor: 'pointer', accentColor: '#c0201f', flexShrink: 0 }}
-              />
-              <span style={{ fontSize: '0.85rem', fontWeight: 600, color: '#111' }}>
-                I confirm I have transferred {fmt(amountToPayNow)}
-              </span>
-            </label>
           </div>
+        ))}
+
+        <div className="pt-0.5">
+          <Link
+            to="/menu"
+            className="inline-flex items-center gap-1.5 rounded-full border border-[#e7e5e4] py-[8px] px-[14px] text-[13px] font-medium text-[#1c1917] no-underline"
+          >
+            <Plus size={14} strokeWidth={2} />
+            <span>Add another item</span>
+          </Link>
         </div>
-        )}
-
-        {/* Disclaimer removed from inline flow */}
-
-        {/* Complete Order button */}
-        {(() => {
-          const hasUnavailable = unavailableItems.length > 0;
-          const disabled = processing || hasUnavailable;
-          return (
-        <button
-          onClick={() => handlePaystack()}
-          disabled={disabled}
-          style={{ width: '100%', padding: '16px', borderRadius: 14, background: disabled ? 'rgba(192,32,31,0.45)' : '#c0201f', color: '#fff', border: 'none', fontWeight: 900, fontSize: '1rem', cursor: disabled ? 'not-allowed' : 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 10, letterSpacing: '-0.01em', transition: 'background 0.2s' }}>
-          {processing ? <><Loader2 size={18} className="spin" /> Processing…</> : hasUnavailable ? (
-            <>Unavailable items in bag — remove to pay</>
-          ) : (
-            <><PaystackIcon size={20} /> Pay {fmt(amountToPayNow)} securely</>
-          )}
-        </button>
-          );
-        })()}
-
       </div>
 
-      <CutoffModal
+      <hr className="border-0 border-t border-[#e7e5e4] m-0" />
+
+      {/* Delivery Section */}
+      <div key={deliveryType} className="smh-tab-panel flex flex-col gap-[12px]">
+        <h2 className="font-[family-name:var(--font-heading)] font-bold text-[15px] leading-[1.2] tracking-[-0.02em] text-[#1c1917] m-0">
+          {isPickup ? "Store Pickup" : "Delivery"}
+        </h2>
+
+        {!isPickup ? (
+          <>
+            <div className="rounded-[8px] bg-[#fafaf9] p-[16px] flex flex-col gap-[16px]">
+              <Link to="/address?pick=zone" className="flex items-center justify-between gap-3 no-underline">
+                <div className="flex items-center gap-[10px] min-w-0">
+                  <img src="/figma-home/header-location.svg" width="22" height="22" alt="" aria-hidden="true" className="shrink-0" />
+                  <div className="flex flex-col gap-[2px] min-w-0">
+                    <span className="text-[12px] font-medium leading-[16px] text-[#78716c]">Zone</span>
+                    <span
+                      className={`text-[15px] font-medium leading-[1.25] tracking-[-0.02em] truncate ${
+                        hasValidDeliveryZone ? "text-[#1c1917]" : "text-[#c31c1a]"
+                      }`}
+                    >
+                      {displayZone}
+                    </span>
+                  </div>
+                </div>
+                <span className="w-[24px] h-[24px] rounded-full border border-[#44403c] inline-flex items-center justify-center shrink-0">
+                  <img src="/figma-home/cat-circle-chevron.svg" width="18" height="18" alt="" aria-hidden="true" className="-rotate-90" />
+                </span>
+              </Link>
+
+              <hr className="border-0 border-t border-[#e7e5e4] m-0" />
+
+              <Link to="/address" className="flex items-center justify-between gap-3 no-underline">
+                <div className="flex items-center gap-[10px] min-w-0">
+                  <img src="/figma-home/header-location.svg" width="22" height="22" alt="" aria-hidden="true" className="shrink-0" />
+                  <div className="flex flex-col gap-[2px] min-w-0">
+                    <span className="text-[12px] font-medium leading-[16px] text-[#78716c]">Address</span>
+                    <span
+                      className={`text-[15px] font-medium leading-[1.3] tracking-[-0.02em] ${
+                        hasValidDeliveryAddress ? "text-[#1c1917]" : "text-[#c31c1a]"
+                      }`}
+                    >
+                      {displayAddress}
+                    </span>
+                  </div>
+                </div>
+                <span className="w-[24px] h-[24px] rounded-full border border-[#44403c] inline-flex items-center justify-center shrink-0">
+                  <img src="/figma-home/cat-circle-chevron.svg" width="18" height="18" alt="" aria-hidden="true" className="-rotate-90" />
+                </span>
+              </Link>
+            </div>
+          </>
+        ) : (
+          <div className="rounded-[8px] bg-[#fafaf9] p-[16px] flex items-center gap-[10px]">
+            <Store size={22} color="#c31c1a" className="shrink-0" />
+            <div className="flex flex-col gap-[2px]">
+              <span className="text-[12px] font-medium text-[#78716c]">Pickup Hub</span>
+              <span className="text-[15px] font-medium text-[#1c1917]">
+                Smokeyhut Delight Kitchen, Sabo Yaba, Lagos
+              </span>
+            </div>
+          </div>
+        )}
+
+        {/* Schedule delivery or pickup for later */}
+        <div
+          ref={scheduleSectionRef}
+          className="rounded-[8px] bg-[#fafaf9] p-[16px] flex flex-col gap-[12px]"
+        >
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-[10px] min-w-0">
+              <Calendar size={20} color="#c31c1a" className="shrink-0" aria-hidden="true" />
+              <div className="flex flex-col gap-[2px] min-w-0">
+                <span className="text-[14px] font-medium leading-[1.2] tracking-[-0.02em] text-[#1c1917]">
+                  {isPickup ? 'Schedule pickup for later' : 'Schedule delivery for later'}
+                </span>
+                <span className="text-[12px] text-[#78716c] truncate">
+                  {isScheduled && scheduleDate
+                    ? `Scheduled for ${formatReleaseDate(scheduleDate, true)}`
+                    : isPickup
+                      ? 'Standard same-day / next-batch pickup'
+                      : 'Standard same-day / next-batch delivery'}
+                </span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                if (isScheduled && hasPastCutoffItems) {
+                  setShowCutoffModal(true);
+                  return;
+                }
+                if (isScheduled && preorderRequiresFutureDate) {
+                  showToast(
+                    'Pre-order requires future date',
+                    `This pre-order releases ${cartPreorders.formattedLatestReleaseDate || cartPreorders.latestReleaseDate}, so it cannot be delivered today.`,
+                    'info'
+                  );
+                  return;
+                }
+                setIsScheduled((prev) => {
+                  const next = !prev;
+                  if (next && (!scheduleDate || scheduleDate < earliestAllowedScheduleDate)) {
+                    setScheduleDate(earliestAllowedScheduleDate);
+                  }
+                  if (!next) setScheduleDate('');
+                  return next;
+                });
+              }}
+              className={`h-[34px] px-[14px] rounded-full border-0 text-[13px] font-medium cursor-pointer shrink-0 transition-all duration-150 ${
+                isScheduled
+                  ? 'bg-[var(--ds-red-600)] text-white'
+                  : 'bg-[#f5f5f4] text-[#313131]'
+              }`}
+            >
+              {isScheduled ? 'Scheduled' : 'Schedule'}
+            </button>
+          </div>
+
+          {isScheduled && (
+            <div className="pt-1">
+              <DSDatePicker
+                id="checkout-schedule-date"
+                placeholder={isPickup ? 'Select scheduled pickup date' : 'Select scheduled delivery date'}
+                value={scheduleDate}
+                minDate={earliestAllowedScheduleDate}
+                todayDate={todayLagos}
+                formatDisplayValue={(val) => formatReleaseDate(val, true)}
+                onChange={(val) => {
+                  if (val && val < earliestAllowedScheduleDate) {
+                    showToast(
+                      'Select a future date',
+                      'Scheduled orders cannot be set for today. Turn off scheduling if you want same-day delivery.',
+                      'info'
+                    );
+                    setScheduleDate(earliestAllowedScheduleDate);
+                    return;
+                  }
+                  setScheduleDate(val);
+                }}
+                triggerClassName="!h-[48px] !rounded-[8px] !bg-white !border !border-[#e7e5e4] !text-[14px]"
+              />
+            </div>
+          )}
+        </div>
+      </div>
+
+      <hr className="border-0 border-t border-[#e7e5e4] m-0" />
+
+      {/* Contact Details */}
+      <div className="flex flex-col gap-[10px]">
+        <h2 className="font-[family-name:var(--font-heading)] font-bold text-[15px] leading-[1.2] tracking-[-0.02em] text-[#1c1917] m-0">
+          Contact Details
+        </h2>
+        <div className="grid grid-cols-2 gap-[8px]">
+          <input
+            type="text"
+            value={form.firstName}
+            onChange={set('firstName')}
+            onBlur={() => handleContactBlur('firstName')}
+            placeholder="First name"
+            aria-label="First name"
+            className="h-[46px] rounded-[8px] bg-[#fafaf9] border-0 px-[14px] text-[14px] text-[#1c1917] placeholder:text-[#a8a29e] outline-none"
+          />
+          <input
+            type="text"
+            value={form.lastName}
+            onChange={set('lastName')}
+            onBlur={() => handleContactBlur('lastName')}
+            placeholder="Last name"
+            aria-label="Last name"
+            className="h-[46px] rounded-[8px] bg-[#fafaf9] border-0 px-[14px] text-[14px] text-[#1c1917] placeholder:text-[#a8a29e] outline-none"
+          />
+        </div>
+        <input
+          type="tel"
+          inputMode="tel"
+          value={form.phone}
+          onChange={set('phone')}
+          onBlur={() => handleContactBlur('phone')}
+          placeholder="Phone number (e.g. 08012345678)"
+          aria-label="Phone number"
+          className="h-[46px] rounded-[8px] bg-[#fafaf9] border-0 px-[14px] text-[14px] text-[#1c1917] placeholder:text-[#a8a29e] outline-none"
+        />
+        <input
+          type="email"
+          inputMode="email"
+          value={form.email}
+          onChange={set('email')}
+          onBlur={() => handleContactBlur('email')}
+          placeholder="Email address"
+          aria-label="Email address"
+          className="h-[46px] rounded-[8px] bg-[#fafaf9] border-0 px-[14px] text-[14px] text-[#1c1917] placeholder:text-[#a8a29e] outline-none"
+        />
+      </div>
+
+      <hr className="border-0 border-t border-[#e7e5e4] m-0" />
+
+      {/* Note for the rider */}
+      <div className="flex flex-col gap-2.5">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex flex-col gap-[2px]">
+            <span className="text-[15px] font-semibold leading-[1.2] tracking-[-0.02em] text-[#1c1917]">
+              Note for the rider
+            </span>
+            <span className="text-[13px] font-normal leading-[18px] text-[#a8a29e]">
+              Delivery instruction (optional)
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setRiderNoteOpen((v) => !v)}
+            className="h-[36px] px-[14px] rounded-full bg-[#f5f5f4] text-[#313131] border-0 inline-flex items-center gap-[6px] text-[14px] font-medium tracking-[-0.02em] leading-none cursor-pointer shrink-0"
+          >
+            <Plus size={14} strokeWidth={2} />
+            <span>Add</span>
+          </button>
+        </div>
+
+        {riderNoteOpen && (
+          <textarea
+            id="checkout-notes"
+            value={form.notes}
+            onChange={set("notes")}
+            placeholder="Delivery instruction (optional)"
+            rows={2}
+            className="w-full rounded-[8px] bg-[#fafaf9] border-0 p-3 font-[family-name:var(--font-body)] text-[14px] text-[#1c1917] placeholder:text-[#a8a29e] outline-none resize-none"
+          />
+        )}
+      </div>
+
+      <hr className="border-0 border-t border-[#e7e5e4] m-0" />
+
+      {/* Discount Code Row */}
+      {appliedCoupon ? (
+        <div className="flex items-center justify-between px-3.5 py-3 rounded-[8px] bg-[#f0fdf4] border border-[#86efac]">
+          <div className="flex items-center gap-2 text-[14px]">
+            <Tag size={15} color="#16a34a" />
+            <span className="font-bold text-[#16a34a]">{appliedCoupon.code}</span>
+            <span className="text-[#57534e]">
+              {appliedCoupon.type === "free_guinea_fowl" ? "1 Free Guinea Fowl" : `−${fmt(couponDiscount)}`}
+            </span>
+          </div>
+          <button type="button" onClick={removeCoupon} className="border-0 bg-transparent text-[#78716c] cursor-pointer p-1">
+            <X size={16} />
+          </button>
+        </div>
+      ) : (
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center gap-[8px]">
+            <label htmlFor="checkout-coupon-code" className="sr-only">Discount code</label>
+            <input
+              id="checkout-coupon-code"
+              value={couponCode}
+              onChange={(e) => { setCouponCode(e.target.value.toUpperCase()); setCouponError(""); }}
+              onKeyDown={(e) => e.key === "Enter" && applyCoupon()}
+              placeholder="Discount code"
+              className="flex-1 h-[48px] rounded-[8px] bg-[#fafaf9] border-0 px-[14px] text-[14px] tracking-[-0.02em] text-[#1c1917] placeholder:text-[#a8a29e] outline-none"
+            />
+            <button
+              type="button"
+              onClick={applyCoupon}
+              disabled={couponLoading || !couponCode.trim()}
+              className="w-[96px] h-[48px] rounded-[8px] bg-[var(--ds-red-600)] text-white border-0 text-[14px] font-medium tracking-[-0.02em] flex items-center justify-center cursor-pointer shrink-0"
+            >
+              {couponLoading ? <Loader2 size={16} className="animate-spin" /> : "Apply"}
+            </button>
+          </div>
+          {couponError && <span className="text-[12px] text-[var(--ds-red-600)]">{couponError}</span>}
+        </div>
+      )}
+
+      {/* Order Summary Card */}
+      <div className="rounded-[8px] bg-[#fafaf9] p-[16px] flex flex-col gap-[14px]">
+        <div className="flex items-center justify-between text-[14px] leading-[1.2] tracking-[-0.02em] text-[#1c1917]">
+          <span>Subtotal ({totalItemCount} {totalItemCount === 1 ? "item" : "items"})</span>
+          <span>{fmtCta(effectiveSubtotal)}</span>
+        </div>
+        {!isPickup && (
+          <div className="flex flex-col gap-1">
+            <div className="flex items-center justify-between text-[14px] leading-[1.2] tracking-[-0.02em] text-[#1c1917]">
+              <span>Delivery Fee</span>
+              <span className={!hasValidDeliveryZone && !isLegitFreeDelivery ? "font-medium text-[#c31c1a]" : ""}>
+                {!hasValidDeliveryZone && !isLegitFreeDelivery
+                  ? "Select zone"
+                  : effectiveDeliveryFee === 0 && isLegitFreeDelivery
+                    ? "Free"
+                    : productCustomDeliveryFee !== null && baseZoneFee > effectiveDeliveryFee
+                      ? (
+                        <>
+                          <span className="line-through text-[#a8a29e] text-[12px] mr-1.5">{fmt(baseZoneFee)}</span>
+                          <span className="font-medium text-[#1c1917]">{fmt(effectiveDeliveryFee)}</span>
+                        </>
+                      )
+                      : fmt(effectiveDeliveryFee)}
+              </span>
+            </div>
+            {productCustomDeliveryFee !== null && effectiveDeliveryFee > 0 ? (
+              <span className="text-[12px] text-[#78716c] leading-[1.35]">
+                Reduced delivery fee applied for {resolvedAreaName}
+                {baseZoneFee > effectiveDeliveryFee ? ` (was ${fmt(baseZoneFee)}).` : '.'}
+              </span>
+            ) : freeShippingEval.excludedByLocation ? (
+              <span className="text-[12px] text-[#78716c] leading-[1.35]">
+                Free delivery promo does not cover {resolvedAreaName} — standard delivery fee applies.
+              </span>
+            ) : freeShippingEval.hasFreeShippingCoverage && freeShippingEval.hasLocationRestrictions && !hasValidDeliveryZone ? (
+              <span className="text-[12px] text-[#78716c] leading-[1.35]">
+                Free delivery applies to eligible Lagos areas — select your zone above.
+              </span>
+            ) : null}
+          </div>
+        )}
+        {effectiveDiscount > 0 && (
+          <div className="flex items-center justify-between text-[14px] leading-[1.2] tracking-[-0.02em] text-[#16a34a]">
+            <span>Discount</span>
+            <span>−{fmt(effectiveDiscount)}</span>
+          </div>
+        )}
+        <div className="flex items-center justify-between text-[14px] leading-[1.2] tracking-[-0.02em] text-[#1c1917]">
+          <span>Tax</span>
+          <span>{fmtCta(effectiveVat)}</span>
+        </div>
+        <div className="flex items-center justify-between text-[15px] font-semibold leading-[1.2] tracking-[-0.02em] text-[#1c1917]">
+          <span>Total</span>
+          <span>{fmtCta(effectiveTotal)}</span>
+        </div>
+      </div>
+
+      {/* Payment Method */}
+      <div className="flex flex-col gap-[12px]">
+        <h2 className="font-[family-name:var(--font-heading)] font-bold text-[15px] leading-[1.2] tracking-[-0.02em] text-[#1c1917] m-0">
+          Payment Method
+        </h2>
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-[8px] text-[#00c3f7]">
+            <PaystackIcon size={18} />
+            <span className="text-[14px] font-medium leading-[1.2] tracking-[-0.02em] text-[#1c1917]">
+              Pay with Paystack
+            </span>
+          </div>
+          <span className="w-[18px] h-[18px] rounded-full border border-[#313131] inline-flex items-center justify-center shrink-0">
+            <span className="w-[10px] h-[10px] rounded-full bg-[var(--ds-red-600)]" />
+          </span>
+        </div>
+      </div>
+
+      {/* Fixed Bottom Place Order CTA */}
+      <div className="fixed inset-x-0 bottom-0 z-[290] mx-auto w-full max-w-[440px] px-[20px] pt-2 pb-[max(16px,env(safe-area-inset-bottom))] bg-white">
+        <button
+          type="button"
+          onClick={() => {
+            if (cutoffRequiresResolution) {
+              setShowCutoffModal(true);
+              return;
+            }
+            if (!validateForm()) return;
+            if (isScheduled && scheduleDate) {
+              setShowScheduleConfirmModal(true);
+              return;
+            }
+            if (!disclaimerAgreed) {
+              setShowOrderingNoticeModal(true);
+              return;
+            }
+            handlePaystack(false);
+          }}
+          disabled={processing}
+          className="w-full h-[54px] rounded-[8px] bg-[var(--ds-red-600)] text-white border-0 font-[family-name:var(--font-body)] font-medium text-[16px] tracking-[-0.02em] flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+        >
+          {processing ? (
+            <>
+              <Loader2 size={18} className="animate-spin" /> Processing…
+            </>
+          ) : (
+            "Place Order"
+          )}
+        </button>
+      </div>
+
+      <CutoffClosedSheet
         isOpen={showCutoffModal}
-        isPickup={deliveryType === 'pickup'}
-        onAgree={() => { setCutoffAck(true); setShowCutoffModal(false); (activeMethod === 'paystack' ? handlePaystack : handleBankTransfer)(true); }}
-        onClose={() => setShowCutoffModal(false)}
+        items={pastCutoffItems}
+        hasSameDayItems={hasSameDayItemsWithCutoff}
+        onClose={() => {
+          setCutoffDismissed(true);
+          setShowCutoffModal(false);
+        }}
+        onProceedNextDay={() => {
+          setCutoffAck(true);
+          setCutoffDismissed(true);
+          setShowCutoffModal(false);
+          setIsScheduled(true);
+          setScheduleDate((prev) =>
+            !prev || prev < earliestAllowedScheduleDate ? earliestAllowedScheduleDate : prev
+          );
+          requestAnimationFrame(() => {
+            scheduleSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            document.getElementById('checkout-schedule-date')?.focus?.();
+          });
+        }}
+        onRemoveAffectedItems={() => {
+          const removedCount = pastCutoffItems.length;
+          const remainingCount = Math.max(0, items.length - removedCount);
+          pastCutoffItems.forEach((it) => removeItem(it.id));
+          setShowCutoffModal(false);
+          setCutoffAck(false);
+          setCutoffDismissed(false);
+          if (!cartPreorders.hasPreorder) {
+            setIsScheduled(false);
+            setScheduleDate('');
+          }
+          showToast(
+            'Bag updated',
+            remainingCount > 0
+              ? `${removedCount === 1 ? 'Affected item' : 'Affected items'} removed. You can continue with same-day delivery.`
+              : `${removedCount === 1 ? 'Affected item' : 'Affected items'} removed. Browse other available items.`,
+            'success'
+          );
+          if (remainingCount === 0) {
+            navigate('/menu');
+          }
+        }}
+      />
+
+      <ScheduledOrderConfirmModal
+        isOpen={showScheduleConfirmModal}
+        scheduleDate={scheduleDate}
+        isPickup={isPickup}
+        canSwitchToSameDay={canSwitchScheduledToToday}
+        lockedReason={scheduleLockedReason}
+        onProceed={() => {
+          setShowScheduleConfirmModal(false);
+          if (!disclaimerAgreed) {
+            setShowOrderingNoticeModal(true);
+            return;
+          }
+          handlePaystack(false);
+        }}
+        onSwitchToToday={() => {
+          setShowScheduleConfirmModal(false);
+          if (!canSwitchScheduledToToday) return;
+          setIsScheduled(false);
+          setScheduleDate('');
+          setTempScheduleDate('');
+          requestAnimationFrame(() => {
+            scheduleSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          });
+          showToast(
+            'Switched to today',
+            isPickup
+              ? 'Scheduled pickup turned off. Your order is now set for pickup today. Tap Place Order to continue.'
+              : 'Scheduled delivery turned off. Your order is now set for delivery today. Tap Place Order to continue.',
+            'success'
+          );
+        }}
+        onClose={() => {
+          setShowScheduleConfirmModal(false);
+          requestAnimationFrame(() => {
+            scheduleSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          });
+        }}
       />
 
       <CheckoutDisclaimerModal
-        isOpen={showDisclaimerModal}
-        onAgree={handleAgreeDisclaimer}
-        onClose={() => setShowDisclaimerModal(false)}
+        isOpen={showOrderingNoticeModal}
+        onAgree={() => {
+          handleToggleDisclaimer(true);
+          setShowOrderingNoticeModal(false);
+          handlePaystack(false);
+        }}
+        onClose={() => setShowOrderingNoticeModal(false)}
       />
     </div>
 
@@ -1641,9 +1903,10 @@ export default function Checkout() {
       )}
 
       {/* Success drawer */}
+      {successData && (
       <div
-        className={`dash-drawer checkout-drawer-premium ${successData ? 'open' : ''}`}
-        style={{ width: '100%', maxWidth: 480, display: 'flex', flexDirection: 'column', boxShadow: successData ? '-12px 0 48px rgba(0,0,0,0.1)' : 'none' }}
+        className="dash-drawer checkout-drawer-premium open"
+        style={{ width: '100%', maxWidth: 480, display: 'flex', flexDirection: 'column', boxShadow: '-12px 0 48px rgba(0,0,0,0.1)' }}
       >
         <div className="dash-drawer-header" style={{ padding: '24px 28px', borderBottom: '1px solid var(--border-subtle)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: 'var(--white)' }}>
           <span style={{ fontWeight: 800, fontSize: '1.2rem', color: 'var(--text)' }}>Order</span>
@@ -1698,43 +1961,25 @@ export default function Checkout() {
           )}
         </div>
 
-        <div className="dash-drawer-footer" style={{ padding: '0 28px 28px', display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <div className="dash-drawer-footer" style={{ padding: '0 28px 28px', display: 'flex', flexDirection: 'column', gap: 10 }}>
+          {successData?.orderId && (
+            <Link
+              to={`/orders?order=${encodeURIComponent(successData.orderId)}`}
+              style={{ width: '100%', padding: '14px', borderRadius: 12, background: '#111', color: '#fff', textDecoration: 'none', fontWeight: 800, fontSize: '0.95rem', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+            >
+              Track Order Live
+            </Link>
+          )}
           <button
+            type="button"
             onClick={() => window.location.href = '/shop'}
-            style={{ width: '100%', padding: '16px', borderRadius: 12, background: '#c0201f', color: '#fff', border: 'none', fontWeight: 800, fontSize: '1rem', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+            style={{ width: '100%', padding: '15px', borderRadius: 12, background: '#c0201f', color: '#fff', border: 'none', fontWeight: 800, fontSize: '1rem', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
           >
             Done — Back to Shop
           </button>
         </div>
       </div>
+      )}
     </>
-  );
-}
-
-function CutoffModal({ isOpen, isPickup, onAgree, onClose }) {
-  if (!isOpen) return null;
-  const when = isPickup ? 'ready for pickup tomorrow' : 'delivered tomorrow';
-  return (
-    <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', zIndex: 9999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 20 }}>
-      <div style={{ background: '#fff', borderRadius: 20, padding: 24, maxWidth: 400, width: '100%', boxShadow: '0 20px 40px rgba(0,0,0,0.2)' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 }}>
-          <div style={{ width: 48, height: 48, borderRadius: '50%', background: '#fffbeb', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
-            <Clock size={24} color="#92400e" />
-          </div>
-          <h3 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 800, color: '#92400e' }}>{isPickup ? 'Next-Day Pickup Notice' : 'Next-Day Delivery Notice'}</h3>
-        </div>
-        <p style={{ fontSize: '0.9rem', color: '#555', lineHeight: 1.6, marginBottom: 24 }}>
-          Your order includes an item that has passed today's order cutoff. It will be <strong>{when}</strong>, not today. Do you want to continue?
-        </p>
-        <div style={{ display: 'flex', gap: 10 }}>
-          <button onClick={onClose} style={{ flex: 1, padding: 14, borderRadius: 12, background: '#f3f4f6', color: '#111', border: 'none', fontWeight: 700, fontSize: '0.95rem', cursor: 'pointer' }}>
-            Go Back
-          </button>
-          <button onClick={onAgree} style={{ flex: 1, padding: 14, borderRadius: 12, background: '#c0201f', color: '#fff', border: 'none', fontWeight: 800, fontSize: '0.95rem', cursor: 'pointer' }}>
-            I Understand
-          </button>
-        </div>
-      </div>
-    </div>
   );
 }

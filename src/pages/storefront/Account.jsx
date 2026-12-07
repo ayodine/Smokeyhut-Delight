@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useCallback } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useSearchParams, useNavigate } from 'react-router-dom';
 import { Calendar, Truck, Search, CheckCircle, Clock } from 'lucide-react';
 import { useCustomerAuth } from '../../context/CustomerAuthContext';
 import { useToast } from '../../context/ToastContext';
@@ -34,6 +34,7 @@ export default function Account() {
   const { user, signInWithGoogle } = useCustomerAuth();
   const { showToast } = useToast();
   const [searchParams] = useSearchParams();
+  const navigate = useNavigate();
 
   const [orders, setOrders] = useState([]);
   const [items, setItems] = useState({});   // { order_id: [{name, qty, is_preorder, preorder_release_date}] }
@@ -56,14 +57,14 @@ export default function Account() {
     setLoading(true);
     let { data: ords, error } = await customerSupabase
       .from('orders')
-      .select('id, created_at, total, status, payment_method, delivery_status, notes, scheduled_delivery_date, is_preorder, preorder_status, preorder_release_date, requires_dedicated_dispatch, scheduling_history, customer_name, customer_email, customer_phone')
+      .select('id, created_at, total, status, payment_method, delivery_status, packaging_status, rider_id, rider_type, external_rider_status, notes, scheduled_delivery_date, is_preorder, preorder_status, preorder_release_date, requires_dedicated_dispatch, scheduling_history, customer_name, customer_email, customer_phone')
       .eq('user_id', user.id)
       .order('created_at', { ascending: false });
 
     if (error) {
       const fallback = await customerSupabase
         .from('orders')
-        .select('id, created_at, total, status, payment_method, delivery_status, notes, scheduled_delivery_date, customer_name, customer_email, customer_phone')
+        .select('id, created_at, total, status, payment_method, delivery_status, packaging_status, rider_id, rider_type, external_rider_status, notes, scheduled_delivery_date, customer_name, customer_email, customer_phone')
         .eq('user_id', user.id)
         .order('created_at', { ascending: false });
       ords = fallback.data;
@@ -136,19 +137,7 @@ export default function Account() {
       });
 
       if (error) {
-        // Fallback direct update if signed-in owner and RPC migration not yet applied
-        if (user) {
-          const { error: updErr } = await customerSupabase
-            .from('orders')
-            .update({
-              scheduled_delivery_date: selectedDate,
-              delivery_status: 'Rescheduled',
-            })
-            .eq('id', orderObj.id);
-          if (updErr) throw error;
-        } else {
-          throw error;
-        }
+        throw error;
       }
 
       notifyScheduleChange(hadPreviousDate ? 'preorder_date_rescheduled' : 'preorder_date_selected', {
@@ -191,6 +180,14 @@ export default function Account() {
     const minSelectableDate = info.releaseDate && info.releaseDate > todayLagos ? info.releaseDate : todayLagos;
     const isSchedulingThis = schedulingOrderId === o.id;
     const isCancelledOrDelivered = o.status === 'cancelled' || o.status === 'delivered' || o.delivery_status === 'Delivered';
+    const isDispatchedOrPackaged =
+      o.packaging_status === 'packaged' ||
+      Boolean(o.rider_id) ||
+      o.rider_type === 'external_third_party' ||
+      ['in transit', 'in_transit', 'out for delivery', 'out_for_delivery', 'picked up', 'picked_up', 'delivered', 'collected'].includes(
+        String(o.delivery_status || '').trim().toLowerCase()
+      );
+    const canReschedule = !isCancelledOrDelivered && !isDispatchedOrPackaged && o.can_schedule_now !== false;
     const orderItemsList = isGuestLookup
       ? (o.items || [])
       : (items[o.id] || []);
@@ -247,7 +244,7 @@ export default function Account() {
                 </div>
               </div>
 
-              {!isCancelledOrDelivered && (
+              {canReschedule ? (
                 <button
                   type="button"
                   onClick={() => {
@@ -279,7 +276,11 @@ export default function Account() {
                       ? 'Reschedule Delivery Date'
                       : 'Select Delivery Date'}
                 </button>
-              )}
+              ) : (!isCancelledOrDelivered && isDispatchedOrPackaged) ? (
+                <span style={{ fontSize: '0.74rem', color: '#92400e', fontWeight: 600 }}>
+                  Already packaged or dispatched — contact support to change date
+                </span>
+              ) : null}
             </div>
 
             {isSchedulingThis && (
@@ -336,8 +337,20 @@ export default function Account() {
   };
 
   return (
-    <div style={{ maxWidth: 760, margin: '40px auto', padding: '0 20px 60px' }}>
-      <h1 style={{ fontSize: '1.5rem', fontWeight: 900, marginBottom: 8 }}>My Orders &amp; Pre-Order Scheduling</h1>
+    <div className="smh-sticky-parent" style={{ maxWidth: 760, margin: '0 auto', padding: '0 20px calc(108px + env(safe-area-inset-bottom))' }}>
+      <div className="smh-sticky-header" style={{ marginBottom: 12 }}>
+        <div className="smh-sticky-header-inner flex flex-col gap-[12px]">
+          <button
+            type="button"
+            onClick={() => (window.history.length > 1 ? navigate(-1) : navigate('/'))}
+            className="w-[40px] h-[40px] rounded-full bg-[#f5f5f4] inline-flex items-center justify-center border-0 cursor-pointer shrink-0"
+            aria-label="Go back"
+          >
+            <img src="/figma-home/cat-back-arrow.svg" width="24" height="24" alt="" aria-hidden="true" />
+          </button>
+          <h1 style={{ fontSize: '1.5rem', fontWeight: 900, margin: 0 }}>My Orders &amp; Pre-Order Scheduling</h1>
+        </div>
+      </div>
       <p style={{ color: 'var(--text-muted)', fontSize: '0.9rem', marginBottom: 24 }}>
         Track your orders or select and reschedule your preferred delivery date for pre-ordered items on or after their release date.
       </p>
@@ -349,7 +362,7 @@ export default function Account() {
           <h2 style={{ fontSize: '1rem', fontWeight: 800, margin: 0 }}>Find Order / Schedule Pre-Order Delivery</h2>
         </div>
         <p style={{ fontSize: '0.82rem', color: 'var(--text-muted)', margin: '0 0 14px' }}>
-          Checked out as a guest? Enter your Order Reference (e.g. <code>SH-...</code>) and the Phone Number or Email used at checkout to select or update your pre-order delivery date.
+          Checked out as a guest? Enter your Order Reference (for example, <code>SH-...</code>) and the Phone Number or Email used at checkout to choose or update your pre-order delivery date.
         </p>
         <form onSubmit={handleLookupOrder} style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
           <input

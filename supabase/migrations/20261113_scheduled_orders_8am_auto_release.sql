@@ -42,3 +42,4 @@ SELECT cron.schedule(
   '0 7 * * *',
   'SELECT public.release_due_scheduled_orders()'
 );
+

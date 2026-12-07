@@ -863,15 +863,19 @@ export default function Orders() {
         ? new Date(`${newOrder.orderDate}T${newOrder.orderTime || '00:00'}:00`).toISOString()
         : new Date().toISOString();
 
+      const selectedArea = areas.find(a => String(a.id) === String(newOrder.zoneId));
+      const orderDeliveryFee = Number(newOrder.deliveryFee || 0);
       const { data: inserted, error } = await supabase.from('orders').insert([{
         customer_name: newOrder.name.trim(),
         customer_email: newOrder.email || null,
         customer_phone: newOrder.phone.trim(),
         delivery_address: newOrder.address.trim() || 'Manual / Offline',
+        delivery_zone: selectedArea?.name || null,
         payment_method: newOrder.payment,
         store_id: newOrder.store ? Number(newOrder.store) : null,
         total: newOrderTotal,
-        delivery_fee: Number(newOrder.deliveryFee || 0),
+        delivery_fee: orderDeliveryFee,
+        base_delivery_fee: Number(selectedArea?.price ?? orderDeliveryFee) || 0,
         status: 'pending',
         notes: notesStr,
         created_at: orderTimestamp,
@@ -959,17 +963,21 @@ export default function Orders() {
 
         const validItems = orderData.items.filter(i => i.name.trim() && Number(i.price) > 0);
         const itemsSubtotal = validItems.reduce((s, i) => s + (Number(i.qty) * Number(i.price) || 0), 0);
-        const total = itemsSubtotal;
+        const selectedArea = areas.find(a => String(a.id) === String(orderData.zoneId));
+        const orderDeliveryFee = Number(orderData.deliveryFee || 0);
+        const total = itemsSubtotal + orderDeliveryFee;
 
         const { data: inserted, error: orderError } = await supabase.from('orders').insert({
           customer_name: orderData.name.trim(),
           customer_email: orderData.email || null,
           customer_phone: orderData.phone.trim(),
           delivery_address: orderData.address.trim() || 'Manual / Offline',
+          delivery_zone: selectedArea?.name || null,
           payment_method: orderData.payment,
           store_id: orderData.store ? Number(orderData.store) : null,
           total,
-          delivery_fee: Number(orderData.deliveryFee || 0),
+          delivery_fee: orderDeliveryFee,
+          base_delivery_fee: Number(selectedArea?.price ?? orderDeliveryFee) || 0,
           status: 'pending',
           notes: notesStr,
           created_at: orderTimestamp,
