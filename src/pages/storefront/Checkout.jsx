@@ -16,6 +16,7 @@ import { checkCustomerAlreadyUsedCoupon, isCustomerEligibleForCoupon, getLastCou
 import { trackInitiateCheckout, trackAddPaymentInfo, trackPurchase, updateSnapchatUserMatching } from '../../lib/analytics';
 import { getAttribution, formatAttributionForNotes } from '../../lib/attribution';
 import PromoProgressBanner from '../../components/PromoProgressBanner';
+import CartUpsellRail from '../../components/CartUpsellRail';
 import {
   buildCheckoutSignature,
   getOrCreateIdempotencyKey,
@@ -1410,6 +1411,8 @@ export default function Checkout() {
             </div>
           </div>
         ))}
+
+        <CartUpsellRail variant="checkout" />
 
         <div className="pt-0.5">
           <Link

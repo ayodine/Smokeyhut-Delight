@@ -3,10 +3,12 @@ import { useCartTracker } from '../hooks/useCartTracker';
 import { publicSupabase } from '../lib/supabase';
 import { fetchActivePromos, findBestCartPromo } from '../lib/promoOffers';
 import { trackAddToCart } from '../lib/analytics';
+import { isBukaRiceProduct } from '../lib/mealUpsells';
 
 const CartContext = createContext(null);
 
 const CART_KEY = 'smokeyhut_cart';
+const UPSELL_DISMISSED_KEY = 'smokeyhut_buka_upsell_dismissed';
 
 export function CartProvider({ children }) {
   const [items, setItems] = useState(() => {
@@ -30,6 +32,14 @@ export function CartProvider({ children }) {
 
   const [activePromos, setActivePromos] = useState([]);
   const [promosLoading, setPromosLoading] = useState(true);
+  const [upsellPrompt, setUpsellPrompt] = useState(null);
+  const [upsellSessionDismissed, setUpsellSessionDismissed] = useState(() => {
+    try {
+      return sessionStorage.getItem(UPSELL_DISMISSED_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
 
   const loadPromos = useCallback(async () => {
     try {
@@ -85,7 +95,19 @@ export function CartProvider({ children }) {
     trackCartChange(items, total, itemCount);
   }, [items, total, itemCount, trackCartChange]);
 
-  const addItem = useCallback((product) => {
+  const dismissUpsellPrompt = useCallback((markSessionDismissed = false) => {
+    setUpsellPrompt(null);
+    if (markSessionDismissed) {
+      setUpsellSessionDismissed(true);
+      try {
+        sessionStorage.setItem(UPSELL_DISMISSED_KEY, '1');
+      } catch {
+        // ignore storage errors
+      }
+    }
+  }, []);
+
+  const addItem = useCallback((product, options = {}) => {
     const addQty = Math.max(1, Number(product?.qty || 1));
     setItems(prev => {
       const existing = prev.find(i => i.id === product.id);
@@ -95,6 +117,13 @@ export function CartProvider({ children }) {
       return [...prev, { ...product, qty: addQty }];
     });
 
+    if (!options?.skipUpsellPrompt && isBukaRiceProduct(product) && !upsellSessionDismissed) {
+      setUpsellPrompt({
+        triggerProduct: product,
+        openedAt: Date.now(),
+      });
+    }
+
     trackAddToCart({
       id: product.id,
       name: product.name,
@@ -102,7 +131,7 @@ export function CartProvider({ children }) {
       qty: addQty,
       category: product.category_id || product.category || '',
     });
-  }, []);
+  }, [upsellSessionDismissed]);
 
   const syncCartWithDbProducts = useCallback((dbProductsMap) => {
     if (!dbProductsMap || typeof dbProductsMap.get !== 'function') return;
@@ -246,6 +275,9 @@ export function CartProvider({ children }) {
       promoEvaluation,
       promoRewardItem,
       refreshPromos: loadPromos,
+      upsellPrompt,
+      dismissUpsellPrompt,
+      upsellSessionDismissed,
     }),
     [
       items,
@@ -266,6 +298,9 @@ export function CartProvider({ children }) {
       promoEvaluation,
       promoRewardItem,
       loadPromos,
+      upsellPrompt,
+      dismissUpsellPrompt,
+      upsellSessionDismissed,
     ]
   );
 

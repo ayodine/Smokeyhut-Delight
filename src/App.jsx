@@ -23,6 +23,7 @@ import { PwaInstallProvider } from './context/PwaInstallContext';
 import Navbar from './components/Navbar';
 import PwaInstallSheet from './components/PwaInstallSheet';
 import PopupBannerOverlay from './components/PopupBannerOverlay';
+import MealUpsellSheet from './components/MealUpsellSheet';
 import SplashOverlay from './components/SplashOverlay';
 import OfflineBanner from './components/OfflineBanner';
 import { readSavedDeliveryZone } from './components/DeliveryAreaSheet';
@@ -260,6 +261,7 @@ function StorefrontLayout() {
           <Route path="design-system" element={<div className="desktop-editorial-page"><DesignSystemShowcase /></div>} />
         </Routes>
         <PopupBannerOverlay isDesktop />
+        <MealUpsellSheet isDesktop />
       </DesktopLayout>
     );
   }
@@ -295,6 +297,7 @@ function StorefrontLayout() {
         <Navbar />
         <SplashOverlay visible={!isDesktop && splashVisible} onComplete={handleSplashComplete} />
         <PopupBannerOverlay isDesktop={false} blocked={splashVisible} />
+        <MealUpsellSheet isDesktop={false} blocked={splashVisible} />
         {!location.pathname.startsWith('/payment') && !location.pathname.startsWith('/onboarding') && (
           <PwaInstallSheet />
         )}

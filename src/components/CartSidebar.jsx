@@ -9,6 +9,7 @@ import { evaluateCartPreorders, formatReleaseDate } from '../lib/preorderUtils';
 import { evaluateDispatchCapacitySurcharge } from '../lib/dispatchPricing';
 import PromoProgressBanner from './PromoProgressBanner';
 import CutoffClosedSheet from './CutoffClosedSheet';
+import CartUpsellRail from './CartUpsellRail';
 
 export default function CartSidebar({ isOpen, onClose }) {
   const { items, updateQty, removeItem, total, itemCount, promoRewardItem, syncCartWithDbProducts } = useCart();
@@ -140,6 +141,8 @@ export default function CartSidebar({ isOpen, onClose }) {
                   </div>
                 </div>
               )}
+
+              <CartUpsellRail variant="sidebar" />
             </>
           )}
         </div>

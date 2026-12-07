@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Calendar, Minus, Plus, Sparkles, X } from 'lucide-react';
+import { AlertTriangle, Calendar, Minus, Plus, Sparkles, Utensils, X } from 'lucide-react';
 import { DSDropdown } from './ui';
 import { useCart } from '../context/CartContext';
 import { useToast } from '../context/ToastContext';
 import { formatVariantOrderItemName } from '../lib/productVariants';
 import { getPreorderState, formatReleaseDate } from '../lib/preorderUtils';
 import { getCutoffState, formatCutoffTime } from '../lib/deliveryCutoff';
+import { getBukaRiceUpsellSuggestions, isBukaRiceProduct } from '../lib/mealUpsells';
+import { useUpsellCatalog } from '../hooks/useUpsellCatalog';
 import SameDayCutoffModal from './SameDayCutoffModal';
 import { ProductImageBadges } from '../lib/productBadges';
 
@@ -22,9 +24,9 @@ function getUnitSuffix(product) {
   return 'Pcs';
 }
 
-export default function ProductDetailSheet({ product, isOpen, onClose }) {
+export default function ProductDetailSheet({ product, isOpen, onClose, catalogProducts = null }) {
   const dialogRef = useRef(null);
-  const { addItem } = useCart();
+  const { addItem, items: cartItems } = useCart();
   const { showToast } = useToast();
 
   const variants = useMemo(
@@ -41,6 +43,7 @@ export default function ProductDetailSheet({ product, isOpen, onClose }) {
   const [quantityState, setQuantityState] = useState({ key: null, qty: 1 });
   const [spiceLevel, setSpiceLevel] = useState('Signature Smokey (Standard)');
   const [noteState, setNoteState] = useState({ key: null, note: '' });
+  const [addonState, setAddonState] = useState({ key: null, qtys: {} });
   const [showPrefs, setShowPrefs] = useState(false);
 
   const sheetKey = isOpen ? (product?.id ?? null) : null;
@@ -51,6 +54,10 @@ export default function ProductDetailSheet({ product, isOpen, onClose }) {
   const selectedId = selectedState.key === sheetKey ? selectedState.id : (firstActive?.id ?? null);
   const quantity = quantityState.key === sheetKey ? quantityState.qty : 1;
   const customerNote = noteState.key === sheetKey ? noteState.note : '';
+  const addonQtys = useMemo(
+    () => (addonState.key === sheetKey ? addonState.qtys : {}),
+    [addonState, sheetKey],
+  );
 
   const setSelectedId = (id) => setSelectedState({ key: sheetKey, id });
   const setQuantity = (updater) =>
@@ -60,6 +67,17 @@ export default function ProductDetailSheet({ product, isOpen, onClose }) {
       return { key: sheetKey, qty: Math.max(1, next) };
     });
   const setCustomerNote = (note) => setNoteState({ key: sheetKey, note });
+  const setAddonQty = (addonId, nextQty) => {
+    setAddonState((prev) => {
+      const base = prev.key === sheetKey ? { ...prev.qtys } : {};
+      if (nextQty <= 0) {
+        delete base[String(addonId)];
+      } else {
+        base[String(addonId)] = nextQty;
+      }
+      return { key: sheetKey, qtys: base };
+    });
+  };
   const [cutoffConfirmOpen, setCutoffConfirmOpen] = useState(false);
 
   useEffect(() => {
@@ -113,6 +131,32 @@ export default function ProductDetailSheet({ product, isOpen, onClose }) {
   const totalPrice = unitPrice * quantity;
   const unitSuffix = getUnitSuffix(product);
 
+  const isBukaRice = isBukaRiceProduct(activeVariant || product);
+  const resolvedCatalog = useUpsellCatalog(Boolean(isOpen && isBukaRice), catalogProducts);
+  const upsell = useMemo(
+    () =>
+      getBukaRiceUpsellSuggestions({
+        triggerProduct: activeVariant || product,
+        cartItems,
+        catalogProducts: resolvedCatalog,
+        limit: 5,
+        excludeInCart: false,
+      }),
+    [activeVariant, product, cartItems, resolvedCatalog],
+  );
+
+  const selectedAddons = useMemo(
+    () =>
+      (upsell.suggestions || [])
+        .map((s) => ({ suggestion: s, qty: Number(addonQtys[String(s.id)] || 0) }))
+        .filter((entry) => entry.qty > 0),
+    [upsell.suggestions, addonQtys],
+  );
+  const addonsCount = selectedAddons.reduce((sum, entry) => sum + entry.qty, 0);
+  const addonsTotal = selectedAddons.reduce((sum, entry) => sum + entry.suggestion.price * entry.qty, 0);
+  const totalItemsCount = quantity + addonsCount;
+  const grandTotal = totalPrice + addonsTotal;
+
   const commitAdd = () => {
     if (!activeVariant || isDisabled) return;
     const displayName = activeVariant.variant_label
@@ -123,18 +167,49 @@ export default function ProductDetailSheet({ product, isOpen, onClose }) {
         )
       : activeVariant.original_name || activeVariant.name || product?.name;
 
-    addItem({
-      ...activeVariant,
-      id: activeVariant.id,
-      name: displayName,
-      qty: quantity,
-      category_id: activeVariant?.category_id ?? product?.category_id,
-      image: activeVariant.image || product?.image,
-      is_mock: isMock,
-      is_preorder: isPreorder,
-      customer_preferences: customerNote ? `${spiceLevel} — ${customerNote}` : spiceLevel,
+    addItem(
+      {
+        ...activeVariant,
+        id: activeVariant.id,
+        name: displayName,
+        qty: quantity,
+        category_id: activeVariant?.category_id ?? product?.category_id,
+        image: activeVariant.image || product?.image,
+        is_mock: isMock,
+        is_preorder: isPreorder,
+        customer_preferences: customerNote ? `${spiceLevel} — ${customerNote}` : spiceLevel,
+      },
+      { skipUpsellPrompt: true },
+    );
+
+    selectedAddons.forEach(({ suggestion, qty: addonQty }) => {
+      const raw = suggestion.rawProduct || {};
+      addItem(
+        {
+          ...raw,
+          id: suggestion.id,
+          name: suggestion.name,
+          price: suggestion.price,
+          qty: addonQty,
+          category_id: suggestion.category_id,
+          image: suggestion.image,
+          unit: suggestion.unit,
+          is_mock: Boolean(raw.is_mock),
+          is_preorder: Boolean(raw.preorder_enabled),
+        },
+        { skipUpsellPrompt: true },
+      );
     });
-    showToast('Added to Bag', `${quantity}× ${displayName} added to your cart.`, 'success');
+
+    if (addonsCount > 0) {
+      showToast(
+        'Added to Bag',
+        `${quantity}× ${displayName} + ${addonsCount} pairing${addonsCount === 1 ? '' : 's'} added to your cart.`,
+        'success',
+      );
+    } else {
+      showToast('Added to Bag', `${quantity}× ${displayName} added to your cart.`, 'success');
+    }
     setCutoffConfirmOpen(false);
     dialogRef.current?.close();
   };
@@ -319,6 +394,115 @@ export default function ProductDetailSheet({ product, isOpen, onClose }) {
                 />
               </div>
             )}
+
+            {/* Buka Rice Upsell Pairings (Clean Hairline Rows) */}
+            {isBukaRice && upsell.shouldShow && (
+              <div
+                data-testid="buka-rice-detail-upsell"
+                className="mt-2 pt-3.5 border-t border-[#eceae6] flex flex-col gap-1.5"
+              >
+                <div className="flex flex-col gap-0.5 pb-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-[family-name:var(--font-heading)] font-bold text-[15px] tracking-[-0.02em] text-[#1c1917]">
+                      {upsell.heading}
+                    </span>
+                    {upsell.keepsFreeDelivery && (
+                      <span className="text-[11px] font-medium text-[#15803d] whitespace-nowrap">
+                        Free delivery applies
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-[12px] text-[#78716c] leading-[1.35]">
+                    {upsell.subtitle}
+                  </span>
+                </div>
+
+                <div className="divide-y divide-[#eceae6]">
+                  {upsell.suggestions.map((item) => {
+                    const selectedQty = Number(addonQtys[String(item.id)] || 0);
+                    const title = item.displayTitle || item.name;
+                    return (
+                      <div
+                        key={item.id}
+                        className="py-2.5 flex items-center justify-between gap-3"
+                      >
+                        <div className="flex items-center gap-3 min-w-0 flex-1">
+                          {item.image ? (
+                            <img
+                              src={item.image}
+                              alt={item.name}
+                              className={`w-[52px] h-[52px] rounded-[10px] object-cover shrink-0 bg-[#f5f5f4] ${
+                                selectedQty > 0 ? 'ring-2 ring-[#c31c1a]/25' : ''
+                              }`}
+                            />
+                          ) : (
+                            <div className="w-[52px] h-[52px] rounded-[10px] bg-[#f5f5f4] flex items-center justify-center shrink-0 text-[#a8a29e]">
+                              <Utensils size={16} aria-hidden="true" />
+                            </div>
+                          )}
+                          <div className="min-w-0 flex flex-col gap-0.5">
+                            <span className="text-[14px] font-medium text-[#1c1917] leading-[1.25] line-clamp-2">
+                              {title}
+                            </span>
+                            <div className="flex items-center gap-1.5 flex-wrap text-[12px] text-[#78716c]">
+                              <span className="text-[13px] font-semibold text-[#1c1917] tabular-nums">
+                                +{fmt(item.price)}
+                              </span>
+                              {item.variantNote && (
+                                <span>· {item.variantNote}</span>
+                              )}
+                              {item.isHeroPick && (
+                                <span className="font-semibold text-[#c31c1a]">
+                                  · Popular
+                                </span>
+                              )}
+                              {item.isPastCutoff && (
+                                <span className="font-medium text-[#9a3412]">
+                                  · Next-day
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        {selectedQty > 0 ? (
+                          <div className="h-[34px] rounded-full bg-[#c31c1a] text-white px-2 flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => setAddonQty(item.id, selectedQty - 1)}
+                              aria-label={`Remove ${item.name} add-on`}
+                              className="w-5 h-5 border-0 bg-transparent inline-flex items-center justify-center text-white cursor-pointer"
+                            >
+                              <Minus size={12} strokeWidth={2.5} />
+                            </button>
+                            <span className="text-[12px] font-bold text-white min-w-[14px] text-center tabular-nums">
+                              {selectedQty}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setAddonQty(item.id, selectedQty + 1)}
+                              aria-label={`Add another ${item.name}`}
+                              className="w-5 h-5 border-0 bg-transparent inline-flex items-center justify-center text-white cursor-pointer"
+                            >
+                              <Plus size={12} strokeWidth={2.5} />
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setAddonQty(item.id, 1)}
+                            aria-label={`Add ${item.name}`}
+                            className="w-[34px] h-[34px] rounded-full border border-[#d6d3d1] bg-white text-[#1c1917] inline-flex items-center justify-center cursor-pointer hover:border-[#c31c1a] hover:text-[#c31c1a] active:scale-95 transition-all shrink-0"
+                          >
+                            <Plus size={15} strokeWidth={2.2} />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
           </div>
 
@@ -358,7 +542,11 @@ export default function ProductDetailSheet({ product, isOpen, onClose }) {
               disabled={isDisabled}
               className="flex-1 h-[54px] rounded-[8px] bg-[#c31c1a] text-white font-[family-name:var(--font-body)] font-medium text-[16px] tracking-[-0.03em] flex items-center justify-center border-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              {isDisabled ? 'Unavailable' : `Add ${fmtCta(totalPrice)}`}
+              {isDisabled
+                ? 'Unavailable'
+                : addonsCount > 0
+                  ? `Add ${totalItemsCount} items · ${fmtCta(grandTotal)}`
+                  : `Add ${fmtCta(totalPrice)}`}
             </button>
           </div>
         </div>

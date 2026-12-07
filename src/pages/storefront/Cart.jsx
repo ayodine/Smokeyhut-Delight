@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { Minus, Plus, ShoppingBag, Trash2, Utensils } from 'lucide-react';
 import { ToastNotification } from '../../components/ui';
 import CutoffClosedSheet from '../../components/CutoffClosedSheet';
+import CartUpsellRail from '../../components/CartUpsellRail';
 import { useCart } from '../../context/CartContext';
 import { useToast } from '../../context/ToastContext';
 import { verifyCartItemsAvailability } from '../../lib/productAvailability';
@@ -280,6 +281,8 @@ export default function Cart() {
               <span className="text-[13px] font-bold text-[var(--ds-red-600)]">FREE</span>
             </div>
           )}
+
+          <CartUpsellRail variant="cart" />
 
           {/* Add another item pill (Figma 67:8697) */}
           <div className="pt-1">
